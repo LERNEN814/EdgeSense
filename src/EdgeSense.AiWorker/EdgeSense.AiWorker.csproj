@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>EdgeSense.AiWorker</AssemblyName>
+    <RootNamespace>EdgeSense.AiWorker</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EdgeSense.Core.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
+    <PackageReference Include="OpenVINO.CSharp.API" Version="2025.4.0" />
+    <PackageReference Include="OpenVINO.runtime.win" Version="2025.4.0" NoWarn="NU1701" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EdgeSense.Core\EdgeSense.Core.csproj" />
+  </ItemGroup>
+</Project>

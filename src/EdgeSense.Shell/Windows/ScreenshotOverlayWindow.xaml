@@ -1,0 +1,309 @@
+<Window x:Class="EdgeSense.Shell.Windows.ScreenshotOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="EdgeSense Screenshot Overlay"
+        Topmost="True"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        Background="#FF000000"
+        Focusable="True">
+
+    <Grid x:Name="RootGrid"
+          Background="#FF000000"
+          Focusable="True"
+          SizeChanged="OnRootGridSizeChanged">
+
+        <!-- 1:1 physical pixel frozen frame, NearestNeighbor for zero SoftwareOnly blur/cost -->
+        <Image x:Name="CaptureImage"
+               Stretch="Fill"
+               RenderOptions.BitmapScalingMode="NearestNeighbor"
+               SnapsToDevicePixels="True"
+               IsHitTestVisible="False" />
+
+        <!-- 4 lightweight Rectangle dimmer quads (never CombinedGeometry) -->
+        <Canvas x:Name="DimmerCanvas" IsHitTestVisible="False">
+            <Rectangle x:Name="DimTop" Fill="#36000000" />
+            <Rectangle x:Name="DimBottom" Fill="#68000000" Visibility="Collapsed" />
+            <Rectangle x:Name="DimLeft" Fill="#68000000" Visibility="Collapsed" />
+            <Rectangle x:Name="DimRight" Fill="#68000000" Visibility="Collapsed" />
+        </Canvas>
+
+        <!-- Mode A: Invisible OCR text selection highlight spans -->
+        <Canvas x:Name="TextHighlightCanvas" IsHitTestVisible="False" />
+
+        <!-- Mode B: Region box border & live physical pixel badge -->
+        <Canvas x:Name="SelectionVisualCanvas" IsHitTestVisible="False">
+            <Border x:Name="RegionBoxBorder"
+                    Visibility="Collapsed"
+                    BorderBrush="{StaticResource AccentBlueBrush}"
+                    BorderThickness="1.5"
+                    CornerRadius="3"
+                    Background="Transparent" />
+            <Border x:Name="DimensionBadge"
+                    Visibility="Collapsed"
+                    Background="#DE141922"
+                    BorderBrush="#44FFFFFF"
+                    BorderThickness="1"
+                    CornerRadius="5"
+                    Padding="7,3">
+                <TextBlock x:Name="DimensionBadgeText"
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           FontFamily="Consolas, Microsoft YaHei UI, Segoe UI"
+                           FontSize="11.5"
+                           FontWeight="SemiBold" />
+            </Border>
+        </Canvas>
+
+        <!-- Pointer interaction surface -->
+        <Canvas x:Name="InteractionCanvas"
+                Background="Transparent"
+                MouseLeftButtonDown="OnInteractionMouseLeftButtonDown"
+                MouseMove="OnInteractionMouseMove"
+                MouseLeftButtonUp="OnInteractionMouseLeftButtonUp"
+                MouseRightButtonDown="OnInteractionMouseRightButtonDown" />
+
+        <!-- Floating Action Pill & Inline AI Card (Background="{x:Null}" passes clicks through empty areas) -->
+        <Canvas x:Name="FloatingUiCanvas">
+            <Border x:Name="ActionPillBorder"
+                    Visibility="Collapsed"
+                    Background="#E8181C24"
+                    BorderBrush="#40FFFFFF"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="6,5">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="ActionPillTransform" />
+                </Border.RenderTransform>
+                <Grid>
+                    <!-- Mode A: Text selection actions -->
+                    <StackPanel x:Name="ModeAButtonPanel"
+                                Orientation="Horizontal"
+                                Visibility="Collapsed">
+                        <Button Content="复制"
+                                Style="{StaticResource GlassPrimaryButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnCopyTextClick" />
+                        <Button Content="翻译"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnTranslateTextClick" />
+                        <Button Content="联网搜索"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnWebSearchClick" />
+                        <Button Content="问 AI"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Click="OnAskAiTextClick" />
+                    </StackPanel>
+
+                    <!-- Mode B: Region box actions -->
+                    <StackPanel x:Name="ModeBButtonPanel"
+                                Orientation="Horizontal"
+                                Visibility="Collapsed">
+                        <Button Content="提取文字 (OCR)"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnExtractRegionOcrClick" />
+                        <Button Content="以图搜图"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnImageSearchClick" />
+                        <Button Content="解释/总结区域"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnExplainRegionClick" />
+                        <Button Content="存入智能收藏"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,4,0"
+                                Click="OnSaveRegionVaultClick" />
+                        <Button Content="复制截图"
+                                Style="{StaticResource GlassPrimaryButtonStyle}"
+                                Click="OnCopyRegionImageClick" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Compact dark glass inline card for OCR text / AI streaming responses -->
+            <Border x:Name="AiCardBorder"
+                    Visibility="Collapsed"
+                    Width="460"
+                    MaxHeight="420"
+                    Background="#EC161B24"
+                    BorderBrush="#42FFFFFF"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="14,12">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="AiCardTransform" />
+                </Border.RenderTransform>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Card Header -->
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="AiCardTitleText"
+                                   Grid.Column="0"
+                                   Text="AI 助手"
+                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                   FontFamily="Microsoft YaHei UI, Segoe UI"
+                                   FontSize="13.5"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="AiCardStatusText"
+                                   Grid.Column="1"
+                                   Text=""
+                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontFamily="Microsoft YaHei UI, Segoe UI"
+                                   FontSize="11.5"
+                                   Margin="8,0,10,0"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Column="2"
+                                Content="✕"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Padding="7,2"
+                                ToolTip="关闭卡片"
+                                Click="OnCloseAiCardClick" />
+                    </Grid>
+
+                    <!-- Card Body -->
+                    <Border Grid.Row="1"
+                            Background="#550E121A"
+                            BorderBrush="#22FFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="10,8">
+                        <ScrollViewer x:Name="AiResponseScroll"
+                                      MaxHeight="210"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <TextBox x:Name="AiResponseTextBox"
+                                     IsReadOnly="True"
+                                     TextWrapping="Wrap"
+                                     AcceptsReturn="True"
+                                     Background="Transparent"
+                                     BorderThickness="0"
+                                     Foreground="{StaticResource TextPrimaryBrush}"
+                                     CaretBrush="{StaticResource AccentBlueBrush}"
+                                     SelectionBrush="#663B82F6"
+                                     FontFamily="Microsoft YaHei UI, Segoe UI"
+                                     FontSize="13"
+                                     Padding="0" />
+                        </ScrollViewer>
+                    </Border>
+
+                    <!-- Optional follow-up input for [问 AI] -->
+                    <Grid x:Name="AiFollowUpRow"
+                          Grid.Row="2"
+                          Visibility="Collapsed"
+                          Margin="0,10,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid Grid.Column="0" Margin="0,0,6,0">
+                            <TextBox x:Name="AiFollowUpTextBox"
+                                     Style="{StaticResource GlassTextBoxStyle}"
+                                     TextChanged="OnAiFollowUpTextChanged"
+                                     PreviewKeyDown="OnAiFollowUpKeyDown" />
+                            <TextBlock x:Name="AiFollowUpPlaceholder"
+                                       Text="继续追问，按 Enter 发送..."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontFamily="Microsoft YaHei UI, Segoe UI"
+                                       FontSize="12"
+                                       Margin="11,0,10,0"
+                                       VerticalAlignment="Center"
+                                       IsHitTestVisible="False" />
+                        </Grid>
+                        <Button x:Name="AiFollowUpSendButton"
+                                Grid.Column="1"
+                                Content="发送"
+                                Style="{StaticResource GlassPrimaryButtonStyle}"
+                                Padding="12,6"
+                                Click="OnAiFollowUpSendClick" />
+                    </Grid>
+
+                    <!-- Footer actions -->
+                    <StackPanel Grid.Row="3"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Right"
+                                Margin="0,10,0,0">
+                        <Button x:Name="AiGoToSettingsButton"
+                                Content="前往设置下载模型"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,6,0"
+                                Visibility="Collapsed"
+                                Click="OnAiGoToSettingsClick" />
+                        <Button x:Name="AiCopyResultButton"
+                                Content="复制结果"
+                                Style="{StaticResource GlassActionButtonStyle}"
+                                Margin="0,0,6,0"
+                                Click="OnAiCopyResultClick" />
+                        <Button x:Name="AiSaveVaultButton"
+                                Content="存入智能收藏"
+                                Style="{StaticResource GlassPrimaryButtonStyle}"
+                                Click="OnAiSaveVaultClick" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Canvas>
+
+        <!-- Compact top-center status pill (240-360 px wide, 36 px tall) -->
+        <Border x:Name="StatusPillBorder"
+                Height="36"
+                MinWidth="240"
+                MaxWidth="360"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,16,0,0"
+                Background="#DC161B24"
+                BorderBrush="#38FFFFFF"
+                BorderThickness="1"
+                CornerRadius="18"
+                Padding="14,0"
+                IsHitTestVisible="False">
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center">
+                <Ellipse x:Name="StatusDot"
+                         Width="8"
+                         Height="8"
+                         Margin="0,0,8,0"
+                         Fill="{StaticResource AccentBlueBrush}" />
+                <TextBlock x:Name="StatusPillText"
+                           Text="正在识别屏幕文字..."
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           FontFamily="Microsoft YaHei UI, Segoe UI"
+                           FontSize="12"
+                           MaxWidth="312"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+            </StackPanel>
+        </Border>
+
+        <!-- Top-right exit button outside InteractionCanvas so clicking closes immediately without starting drag -->
+        <Button x:Name="OverlayCloseButton"
+                Content="✕ 关闭"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,18,18,0"
+                Padding="12,6"
+                Style="{StaticResource GlassActionButtonStyle}"
+                Cursor="Hand"
+                ToolTip="关闭截图蒙版 (Esc)"
+                Click="OnOverlayCloseButtonClick" />
+    </Grid>
+</Window>

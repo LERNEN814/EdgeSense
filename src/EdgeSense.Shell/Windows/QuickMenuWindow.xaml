@@ -1,0 +1,64 @@
+<Window x:Class="EdgeSense.Shell.Windows.QuickMenuWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="EdgeSense Quick Menu"
+        Width="208"
+        Height="282"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        AllowDrop="True">
+    <Border x:Name="ContentRoot"
+            Background="{StaticResource GlassSurfaceBrush}"
+            BorderBrush="{StaticResource GlassBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="8"
+            Padding="8">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Border x:Name="DropBanner"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    Background="{StaticResource HandleDropGlowBrush}"
+                    CornerRadius="8"
+                    Padding="10,8"
+                    Margin="0,0,0,6">
+                <TextBlock Text="📥 松手存入智能收藏"
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           FontFamily="Microsoft YaHei UI, Segoe UI"
+                           FontSize="12.5"
+                           FontWeight="SemiBold"
+                           HorizontalAlignment="Center" />
+            </Border>
+
+            <StackPanel Grid.Row="1" Orientation="Vertical">
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="✨ AI 多截图"
+                        Click="OnAiScreenshotClick" />
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="📝 总结当前页"
+                        Click="OnSummarizePageClick" />
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="🎵 识别 BGM"
+                        Click="OnRecognizeBgmClick" />
+                <Separator Margin="6,4" Background="#24FFFFFF" />
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="⭐ 智能收藏"
+                        Click="OnSmartShelfClick" />
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="📋 剪贴板"
+                        Click="OnClipboardClick" />
+                <Button Style="{StaticResource QuickMenuItemButtonStyle}"
+                        Content="⚙ 设置"
+                        Click="OnSettingsClick" />
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>
