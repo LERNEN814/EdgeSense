@@ -13,6 +13,38 @@
         ResizeMode="NoResize">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis" />
+        <Style x:Key="VirtualizedCardListBoxStyle" TargetType="ListBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="ScrollViewer.CanContentScroll" Value="True" />
+            <Setter Property="VirtualizingStackPanel.IsVirtualizing" Value="True" />
+            <Setter Property="VirtualizingStackPanel.VirtualizationMode" Value="Recycling" />
+            <Setter Property="VirtualizingStackPanel.ScrollUnit" Value="Pixel" />
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                        <Setter Property="BorderThickness" Value="0" />
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Border x:Name="ContentRoot"
@@ -211,14 +243,12 @@
                         </Grid>
                     </Border>
 
-                    <!-- Smart Shelf Card List -->
-                    <ScrollViewer Grid.Row="2"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel>
-                            <ItemsControl x:Name="VaultItemsControl">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
+                    <!-- Smart Shelf Card List (Virtualized) -->
+                    <Grid Grid.Row="2">
+                        <ListBox x:Name="VaultItemsControl"
+                                 Style="{StaticResource VirtualizedCardListBoxStyle}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
                                         <Border Background="{StaticResource CardBgBrush}"
                                                 BorderBrush="{StaticResource CardBorderBrush}"
                                                 BorderThickness="1"
@@ -384,21 +414,22 @@
                                             </Grid>
                                         </Border>
                                     </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                                </ListBox.ItemTemplate>
+                        </ListBox>
 
-                            <TextBlock x:Name="VaultEmptyText"
-                                       Text="暂无收藏内容。可以从桌面或浏览器拖入文件、图片、链接或文本。"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       FontFamily="Microsoft YaHei UI, Segoe UI"
-                                       FontSize="12.5"
-                                       TextWrapping="Wrap"
-                                       HorizontalAlignment="Center"
-                                       TextAlignment="Center"
-                                       Margin="16,36,16,16"
-                                       Visibility="Collapsed" />
-                        </StackPanel>
-                    </ScrollViewer>
+                        <TextBlock x:Name="VaultEmptyText"
+                                   Text="暂无收藏内容。可以从桌面或浏览器拖入文件、图片、链接或文本。"
+                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontFamily="Microsoft YaHei UI, Segoe UI"
+                                   FontSize="12.5"
+                                   TextWrapping="Wrap"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Top"
+                                   TextAlignment="Center"
+                                   Margin="16,36,16,16"
+                                   IsHitTestVisible="False"
+                                   Visibility="Collapsed" />
+                    </Grid>
                 </Grid>
 
                 <!-- TAB 2: Editable Clipboard -->
@@ -453,14 +484,12 @@
                                    VerticalAlignment="Center" />
                     </Grid>
 
-                    <!-- Clipboard Card List -->
-                    <ScrollViewer Grid.Row="2"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel>
-                            <ItemsControl x:Name="ClipboardItemsControl">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
+                    <!-- Clipboard Card List (Virtualized) -->
+                    <Grid Grid.Row="2">
+                        <ListBox x:Name="ClipboardItemsControl"
+                                 Style="{StaticResource VirtualizedCardListBoxStyle}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
                                         <Border Background="{StaticResource CardBgBrush}"
                                                 BorderBrush="{StaticResource CardBorderBrush}"
                                                 BorderThickness="1"
@@ -621,21 +650,22 @@
                                             </StackPanel>
                                         </Border>
                                     </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                                </ListBox.ItemTemplate>
+                        </ListBox>
 
-                            <TextBlock x:Name="ClipboardEmptyText"
-                                       Text="暂无剪贴板历史记录。复制文本、图片或文件后将自动捕获。"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       FontFamily="Microsoft YaHei UI, Segoe UI"
-                                       FontSize="12.5"
-                                       TextWrapping="Wrap"
-                                       HorizontalAlignment="Center"
-                                       TextAlignment="Center"
-                                       Margin="16,36,16,16"
-                                       Visibility="Collapsed" />
-                        </StackPanel>
-                    </ScrollViewer>
+                        <TextBlock x:Name="ClipboardEmptyText"
+                                   Text="暂无剪贴板历史记录。复制文本、图片或文件后将自动捕获。"
+                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontFamily="Microsoft YaHei UI, Segoe UI"
+                                   FontSize="12.5"
+                                   TextWrapping="Wrap"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Top"
+                                   TextAlignment="Center"
+                                   Margin="16,36,16,16"
+                                   IsHitTestVisible="False"
+                                   Visibility="Collapsed" />
+                    </Grid>
                 </Grid>
 
                 <!-- TAB 3: AI Assistant (Page Summary & Follow-up) -->
@@ -835,11 +865,7 @@
                                                  Content="方案 A：严格离线 (LocalOnly)"
                                                  GroupName="AiModeGroup"
                                                  Style="{StaticResource GlassRadioButtonStyle}"
-                                                 Margin="0,0,0,8"
                                                  Checked="OnAiModeSelectionChanged" />
-                                    <CheckBox x:Name="QuickTranslateCheckBox"
-                                              Content="方案 B 启用本地快速翻译"
-                                              Style="{StaticResource GlassCheckBoxStyle}" />
                                 </StackPanel>
                             </Border>
 

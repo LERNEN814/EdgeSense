@@ -20,12 +20,44 @@ public partial class DrawerWindow
         "使用简洁清晰的简体中文输出结构化总结，包含「核心结论」（3~5 条）与「关键细节」；" +
         "在后续追问中继续围绕当前页面上下文准确回答，不编造页面中不存在的信息。";
 
-    private readonly List<AiChatMessage> _aiChatHistory = new();
+    private List<AiChatMessage> _aiChatHistory => _sessionState.AiChatHistory;
 
     private CancellationTokenSource? _aiSummaryCts;
-    private string _currentSummarySourceTitle = "当前屏幕";
     private bool _isAiStreaming;
-    private bool _hasActivePageContext;
+
+    private string _currentSummarySourceTitle
+    {
+        get => _sessionState.SummarySourceTitle;
+        set => _sessionState.SummarySourceTitle = value;
+    }
+
+    private bool _hasActivePageContext
+    {
+        get => _sessionState.HasActivePageContext;
+        set => _sessionState.HasActivePageContext = value;
+    }
+
+    private void HydrateAiAssistantFromSession()
+    {
+        AiSourceTitleText.Text = _sessionState.SummarySourceTitle;
+        AiSourceMetaText.Text = _sessionState.SummarySourceMeta;
+        AiConversationTextBox.Text = _sessionState.ConversationText;
+        if (!string.IsNullOrEmpty(_sessionState.ConversationText))
+        {
+            AiConversationScroll.ScrollToEnd();
+        }
+    }
+
+    private void SyncAiAssistantToSession()
+    {
+        _sessionState.SummarySourceTitle = AiSourceTitleText.Text ?? DrawerSessionState.DefaultSummarySourceTitle;
+        _sessionState.SummarySourceMeta = AiSourceMetaText.Text ?? DrawerSessionState.DefaultSummarySourceMeta;
+        _sessionState.ConversationText = AiConversationTextBox.Text ?? string.Empty;
+    }
+
+    private static bool IsScrollNearBottom(ScrollViewer scrollViewer) =>
+        scrollViewer.ScrollableHeight <= 1.0 ||
+        scrollViewer.VerticalOffset >= scrollViewer.ScrollableHeight - 28.0;
 
     public async Task StartPageSummaryAsync(CapturedFrame frame)
     {
@@ -147,6 +179,7 @@ public partial class DrawerWindow
         _aiChatHistory.Add(new AiChatMessage("user", promptBuilder.ToString(), pngBytes));
         _hasActivePageContext = true;
         AiConversationTextBox.Text = string.Empty;
+        SyncAiAssistantToSession();
 
         _ = await StreamConversationTurnAsync(localCts, appendSeparator: false);
     }
@@ -167,9 +200,31 @@ public partial class DrawerWindow
         SetAiStreamingUiState(isStreaming: true, statusText: "AI 正在生成总结...");
 
         string baseText = appendSeparator ? AiConversationTextBox.Text : string.Empty;
+        if (!appendSeparator)
+        {
+            AiConversationTextBox.Text = string.Empty;
+        }
+
         var replyBuilder = new StringBuilder();
         string finalStatus = "已完成";
         bool completedWithOutput = false;
+
+        using var streamBuffer = new StreamingTextBuffer(
+            Dispatcher,
+            delta =>
+            {
+                if (!ReferenceEquals(_aiSummaryCts, localCts) || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                bool stickToBottom = IsScrollNearBottom(AiConversationScroll);
+                AiConversationTextBox.AppendText(delta);
+                if (stickToBottom)
+                {
+                    AiConversationScroll.ScrollToEnd();
+                }
+            });
 
         try
         {
@@ -182,14 +237,15 @@ public partial class DrawerWindow
                 }
 
                 replyBuilder.Append(chunk);
-                AiConversationTextBox.Text = baseText + replyBuilder;
-                AiConversationScroll.ScrollToEnd();
+                streamBuffer.Enqueue(chunk);
             }
 
             if (!ReferenceEquals(_aiSummaryCts, localCts) || ct.IsCancellationRequested)
             {
                 return completedWithOutput;
             }
+
+            streamBuffer.FlushNow();
 
             if (replyBuilder.Length > 0)
             {
@@ -203,10 +259,12 @@ public partial class DrawerWindow
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            streamBuffer.FlushNow();
             finalStatus = "已停止";
         }
         catch (LocalLlmNotReadyException)
         {
+            streamBuffer.FlushNow();
             if (ReferenceEquals(_aiSummaryCts, localCts) && !ct.IsCancellationRequested)
             {
                 finalStatus = "本地模型未就绪";
@@ -221,6 +279,7 @@ public partial class DrawerWindow
         }
         catch (Exception ex)
         {
+            streamBuffer.FlushNow();
             if (ReferenceEquals(_aiSummaryCts, localCts) && !ct.IsCancellationRequested)
             {
                 finalStatus = "请求失败";
@@ -232,6 +291,7 @@ public partial class DrawerWindow
         }
         finally
         {
+            SyncAiAssistantToSession();
             if (ReferenceEquals(_aiSummaryCts, localCts))
             {
                 SetAiStreamingUiState(isStreaming: false, statusText: finalStatus);

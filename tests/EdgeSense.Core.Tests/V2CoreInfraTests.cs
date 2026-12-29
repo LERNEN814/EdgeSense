@@ -1,3 +1,5 @@
+using EdgeSense.Core.Ai;
+using EdgeSense.Core.Collections;
 using EdgeSense.Core.Memory;
 using EdgeSense.Core.Paths;
 using Xunit;
@@ -107,6 +109,40 @@ public sealed class V2CoreInfraTests : IDisposable
         Assert.True(File.Exists(activePart));
         Assert.True(File.Exists(activeDownload));
         Assert.True(clearReport.DeletedFiles >= 2);
+    }
+
+    [Fact]
+    public void BoundedLruCache_EvictsLeastRecentlyUsed_AndRefreshesRecencyOnGet()
+    {
+        var cache = new BoundedLruCache<string, int>(capacity: 2, StringComparer.OrdinalIgnoreCase);
+        cache.Set("a", 1);
+        cache.Set("b", 2);
+        Assert.True(cache.TryGet("A", out var aVal) && aVal == 1); // refreshes "a"
+        cache.Set("c", 3); // evicts "b"
+        Assert.False(cache.TryGet("b", out _));
+        Assert.True(cache.TryGet("a", out _));
+        Assert.True(cache.TryGet("c", out _));
+        Assert.Equal(2, cache.Count);
+
+        cache.Clear();
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Fact]
+    public void StreamingDeltaCoalescer_CombinesBurstChunks_AndDrainsCleanly()
+    {
+        var coalescer = new StreamingDeltaCoalescer();
+        Assert.False(coalescer.HasPending);
+        for (int i = 0; i < 50; i++)
+        {
+            coalescer.Append($"t{i}|");
+        }
+
+        Assert.True(coalescer.HasPending);
+        var delta = coalescer.Drain();
+        Assert.False(coalescer.HasPending);
+        Assert.Equal(string.Concat(Enumerable.Range(0, 50).Select(i => $"t{i}|")), delta);
+        Assert.Equal(string.Empty, coalescer.Drain());
     }
 
     private string CreateTempRoot()

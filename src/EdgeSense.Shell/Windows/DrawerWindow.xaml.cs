@@ -115,8 +115,15 @@ public partial class DrawerWindow : Window
         new(EmbeddingDevicePreference.Cpu, "仅 CPU")
     ];
 
+    private readonly DrawerSessionState _sessionState;
+    private readonly CacheMaintenanceService _cacheMaintenanceService;
+    private readonly AsyncThumbnailCache _thumbnailCache = new(capacity: 64);
+
     private MonitorLayoutHelper.ResolvedMonitorLayout? _activeLayout;
     private DockRect _targetRectDip;
+    private IntPtr _cachedHwnd;
+    private int _targetBaseLeftPx;
+    private int _targetBaseTopPx;
     private double _currentSlideOffsetDip;
     private bool _isClosingHide;
     private bool _allowClose;
@@ -130,9 +137,12 @@ public partial class DrawerWindow : Window
     private bool _isDraggingOut;
 
     private bool _isPopulatingSettings;
+    private bool _hasUnsavedSettingsEdits;
     private bool _cloudApiKeyDirty;
     private bool _imageHostApiKeyDirty;
     private bool _bgmApiKeyDirty;
+    private CancellationTokenSource? _vaultThumbCts;
+    private CancellationTokenSource? _clipboardThumbCts;
 
     public DrawerWindow(
         EdgeSenseConfig config,
@@ -153,7 +163,8 @@ public partial class DrawerWindow : Window
         EmbeddingModelManager embeddingModelManager,
         VaultEmbeddingStore vaultEmbeddingStore,
         VaultSemanticIndexer vaultSemanticIndexer,
-        Action<long>? onVaultItemCreated = null)
+        Action<long>? onVaultItemCreated = null,
+        DrawerSessionState? sessionState = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(configStore);
@@ -193,6 +204,9 @@ public partial class DrawerWindow : Window
         _vaultEmbeddingStore = vaultEmbeddingStore;
         _vaultSemanticIndexer = vaultSemanticIndexer;
         _onVaultItemCreated = onVaultItemCreated;
+        _sessionState = sessionState ?? new DrawerSessionState();
+        _cacheMaintenanceService = new CacheMaintenanceService(paths);
+        _activeTab = _sessionState.ActiveTab;
 
         Win32Backdrop.ConfigureAcrylicWindowChrome(this);
         InitializeComponent();
@@ -208,6 +222,14 @@ public partial class DrawerWindow : Window
         LocalLlmBackendCombo.ItemsSource = LocalLlmBackendChoices;
         ImageSearchEngineCombo.ItemsSource = Enum.GetValues<VisualSearchEngine>();
         BgmFallbackCombo.ItemsSource = Enum.GetValues<BgmFallbackProvider>();
+
+        SettingsPanel.AddHandler(TextBoxBase.TextChangedEvent, new TextChangedEventHandler(OnAnySettingsInputChanged));
+        SettingsPanel.AddHandler(ToggleButton.CheckedEvent, new RoutedEventHandler(OnAnySettingsInputChanged));
+        SettingsPanel.AddHandler(ToggleButton.UncheckedEvent, new RoutedEventHandler(OnAnySettingsInputChanged));
+        SettingsPanel.AddHandler(Selector.SelectionChangedEvent, new SelectionChangedEventHandler(OnAnySettingsInputChanged));
+        SettingsPanel.AddHandler(RangeBase.ValueChangedEvent, new RoutedPropertyChangedEventHandler<double>(OnAnySettingsInputChanged));
+
+        HydrateAiAssistantFromSession();
 
         _vaultSemanticIndexer.ProgressChanged += OnSemanticIndexerProgressChanged;
 
@@ -255,6 +277,25 @@ public partial class DrawerWindow : Window
 
     public DrawerTab ActiveTab => _activeTab;
 
+    public bool IsBusyForIdleRecycle =>
+        IsVisible ||
+        _isAiStreaming ||
+        _ocrDownloadCts is not null ||
+        _localLlmDownloadCts is not null ||
+        _bgmModelDownloadCts is not null ||
+        _embeddingModelDownloadCts is not null ||
+        _hasUnsavedSettingsEdits ||
+        _cloudApiKeyDirty ||
+        _imageHostApiKeyDirty ||
+        _bgmApiKeyDirty;
+
+    public void ClearCachesForHide()
+    {
+        CancelAndDisposeCts(ref _vaultThumbCts);
+        CancelAndDisposeCts(ref _clipboardThumbCts);
+        _thumbnailCache.Clear();
+    }
+
     public void OpenTab(DrawerTab tab)
     {
         _isClosingHide = false;
@@ -266,10 +307,12 @@ public partial class DrawerWindow : Window
             layout.WorkAreaDip,
             DrawerWidthDip,
             DrawerMarginDip);
+        (_targetBaseLeftPx, _targetBaseTopPx) = MonitorLayoutHelper.ComputePhysicalTopLeft(layout, _targetRectDip);
 
         if (!IsVisible)
         {
             _currentSlideOffsetDip = SlideOffsetDip;
+            ContentRoot.Opacity = 0.25;
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 layout,
@@ -284,8 +327,14 @@ public partial class DrawerWindow : Window
                 _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
         }
 
+        if (_cachedHwnd == IntPtr.Zero)
+        {
+            _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        }
+
         Activate();
 
+        double scale = layout.Scale;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -293,14 +342,26 @@ public partial class DrawerWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = 0.25 + 0.75 * progress;
                 }
-            });
+            },
+            SpringPresets.SnappyOpen,
+            onSettled: () => ContentRoot.Opacity = 1.0);
     }
 
     public void Toggle()
@@ -325,7 +386,9 @@ public partial class DrawerWindow : Window
         _isClosingHide = true;
         _dragCandidateItem = null;
         CancelAiAssistantWork();
+        SyncAiAssistantToSession();
 
+        double scale = _activeLayout?.Scale ?? 1.0;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -333,20 +396,33 @@ public partial class DrawerWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = Math.Clamp(progress, 0.0, 1.0);
                 }
             },
+            SpringPresets.CrispClose,
             onSettled: () =>
             {
                 if (_isClosingHide)
                 {
                     Hide();
+                    ContentRoot.Opacity = 1.0;
                     _isClosingHide = false;
+                    ClearCachesForHide();
                 }
             });
     }
@@ -393,6 +469,7 @@ public partial class DrawerWindow : Window
     private void SelectTab(DrawerTab tab)
     {
         _activeTab = tab;
+        _sessionState.ActiveTab = tab;
 
         SmartShelfPanel.Visibility = tab == DrawerTab.SmartShelf ? Visibility.Visible : Visibility.Collapsed;
         ClipboardPanel.Visibility = tab == DrawerTab.Clipboard ? Visibility.Visible : Visibility.Collapsed;
@@ -447,6 +524,7 @@ public partial class DrawerWindow : Window
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
+        _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         Win32Backdrop.ApplyAcrylic(this, darkTheme: true);
         Win32Backdrop.SetNoActivate(this, noActivate: false);
         if (_activeLayout is not null)
@@ -508,6 +586,8 @@ public partial class DrawerWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        SyncAiAssistantToSession();
+        ClearCachesForHide();
         _vaultSemanticIndexer.ProgressChanged -= OnSemanticIndexerProgressChanged;
         _animator.Cancel(SlideChannelKey);
         _vaultSearchDebounce.Stop();
@@ -673,10 +753,14 @@ public partial class DrawerWindow : Window
 
     private void ApplyVaultCards(IEnumerable<(VaultItem Item, VaultSearchMatchKind MatchKind)> entries)
     {
+        CancelAndDisposeCts(ref _vaultThumbCts);
+        var thumbCts = new CancellationTokenSource();
+        _vaultThumbCts = thumbCts;
+
         _vaultItems.Clear();
         foreach (var (item, matchKind) in entries)
         {
-            _vaultItems.Add(BuildVaultCard(item, matchKind));
+            _vaultItems.Add(BuildVaultCard(item, matchKind, thumbCts.Token));
         }
 
         VaultCountText.Text = $"{_vaultItems.Count} 项";
@@ -689,13 +773,20 @@ public partial class DrawerWindow : Window
         _onVaultItemCreated?.Invoke(itemId);
     }
 
-    private VaultCardViewModel BuildVaultCard(VaultItem item, VaultSearchMatchKind matchKind = VaultSearchMatchKind.Keyword)
+    private VaultCardViewModel BuildVaultCard(
+        VaultItem item,
+        VaultSearchMatchKind matchKind = VaultSearchMatchKind.Keyword,
+        CancellationToken thumbCt = default)
     {
         BitmapImage? thumbnail = null;
+        string? pendingThumbPath = null;
         if (item.Kind == VaultItemKind.Image && !item.IsMissing && !string.IsNullOrWhiteSpace(item.StoredRelativePath))
         {
             var fullPath = _paths.ResolveDataRelativePath(item.StoredRelativePath);
-            thumbnail = LoadThumbnailSafe(fullPath);
+            if (!_thumbnailCache.TryGet(fullPath, out thumbnail))
+            {
+                pendingThumbPath = fullPath;
+            }
         }
 
         string glyph = item.Kind switch
@@ -736,24 +827,44 @@ public partial class DrawerWindow : Window
             _ => string.Empty
         };
 
-        return new VaultCardViewModel(
-            Item: item,
-            Title: item.Title,
-            MetaSummary: metaSummary,
-            DetailPreview: detailPreview ?? string.Empty,
-            HasDetailPreview: !string.IsNullOrWhiteSpace(detailPreview),
-            TagsDisplay: string.IsNullOrWhiteSpace(item.Tags) ? string.Empty : $"#{item.Tags}",
-            HasTags: !string.IsNullOrWhiteSpace(item.Tags),
-            KindGlyph: glyph,
-            Thumbnail: thumbnail,
-            HasThumbnail: thumbnail is not null,
-            ShowGlyph: thumbnail is null,
-            IsMissing: item.IsMissing,
-            CanInteract: !item.IsMissing,
-            CanLockCopy: item.Kind == VaultItemKind.FileRef && !item.IsLockedCopy && !item.IsMissing,
-            CanRelocate: item.IsMissing && item.Kind == VaultItemKind.FileRef,
-            IsSemanticMatch: isSemanticMatch,
-            SemanticMatchLabel: semanticMatchLabel);
+        var card = new VaultCardViewModel(
+            item: item,
+            title: item.Title,
+            metaSummary: metaSummary,
+            detailPreview: detailPreview ?? string.Empty,
+            hasDetailPreview: !string.IsNullOrWhiteSpace(detailPreview),
+            tagsDisplay: string.IsNullOrWhiteSpace(item.Tags) ? string.Empty : $"#{item.Tags}",
+            hasTags: !string.IsNullOrWhiteSpace(item.Tags),
+            kindGlyph: glyph,
+            thumbnail: thumbnail,
+            isMissing: item.IsMissing,
+            canInteract: !item.IsMissing,
+            canLockCopy: item.Kind == VaultItemKind.FileRef && !item.IsLockedCopy && !item.IsMissing,
+            canRelocate: item.IsMissing && item.Kind == VaultItemKind.FileRef,
+            isSemanticMatch: isSemanticMatch,
+            semanticMatchLabel: semanticMatchLabel);
+
+        if (pendingThumbPath is not null)
+        {
+            _ = LoadVaultThumbnailAsync(card, pendingThumbPath, thumbCt);
+        }
+
+        return card;
+    }
+
+    private async Task LoadVaultThumbnailAsync(VaultCardViewModel card, string fullPath, CancellationToken ct)
+    {
+        try
+        {
+            var bmp = await _thumbnailCache.LoadAsync(fullPath, ct);
+            if (bmp is not null && !ct.IsCancellationRequested && _vaultItems.Contains(card))
+            {
+                card.Thumbnail = bmp;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private void OnVaultDragEnter(object sender, DragEventArgs e)
@@ -1126,6 +1237,10 @@ public partial class DrawerWindow : Window
                 return;
             }
 
+            CancelAndDisposeCts(ref _clipboardThumbCts);
+            var thumbCts = new CancellationTokenSource();
+            _clipboardThumbCts = thumbCts;
+
             bool expandedStillPresent = false;
             _clipboardItems.Clear();
             foreach (var entry in entries)
@@ -1136,7 +1251,7 @@ public partial class DrawerWindow : Window
                     expandedStillPresent = true;
                 }
 
-                _clipboardItems.Add(BuildClipboardCard(entry, expanded));
+                _clipboardItems.Add(BuildClipboardCard(entry, expanded, thumbCts.Token));
             }
 
             if (_expandedClipboardId is not null && !expandedStillPresent)
@@ -1156,13 +1271,17 @@ public partial class DrawerWindow : Window
         }
     }
 
-    private ClipboardCardViewModel BuildClipboardCard(ClipboardEntry entry, bool expanded)
+    private ClipboardCardViewModel BuildClipboardCard(ClipboardEntry entry, bool expanded, CancellationToken thumbCt = default)
     {
         BitmapImage? thumb = null;
+        string? pendingThumbPath = null;
         if (entry.Kind == ClipboardKind.Image && !string.IsNullOrWhiteSpace(entry.ImageRelativePath))
         {
             var fullPath = _paths.ResolveDataRelativePath(entry.ImageRelativePath);
-            thumb = LoadThumbnailSafe(fullPath);
+            if (!_thumbnailCache.TryGet(fullPath, out thumb))
+            {
+                pendingThumbPath = fullPath;
+            }
         }
 
         string fileSummary = entry.Kind == ClipboardKind.FileList
@@ -1170,12 +1289,34 @@ public partial class DrawerWindow : Window
               (entry.FilePaths.Count > 4 ? $"{Environment.NewLine}... 共 {entry.FilePaths.Count} 个文件" : string.Empty)
             : string.Empty;
 
-        return new ClipboardCardViewModel(
+        var card = new ClipboardCardViewModel(
             entry,
             thumb,
             FormatBytes(entry.ImageSizeBytes),
             fileSummary,
             expanded);
+
+        if (pendingThumbPath is not null)
+        {
+            _ = LoadClipboardThumbnailAsync(card, pendingThumbPath, thumbCt);
+        }
+
+        return card;
+    }
+
+    private async Task LoadClipboardThumbnailAsync(ClipboardCardViewModel card, string fullPath, CancellationToken ct)
+    {
+        try
+        {
+            var bmp = await _thumbnailCache.LoadAsync(fullPath, ct);
+            if (bmp is not null && !ct.IsCancellationRequested && _clipboardItems.Contains(card))
+            {
+                card.Thumbnail = bmp;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private void OnClipboardCardClick(object sender, MouseButtonEventArgs e)
@@ -1395,7 +1536,6 @@ public partial class DrawerWindow : Window
         {
             HybridModeRadio.IsChecked = _config.AiMode == AiMode.Hybrid;
             LocalOnlyModeRadio.IsChecked = _config.AiMode == AiMode.LocalOnly;
-            QuickTranslateCheckBox.IsChecked = _config.SchemeBLocalQuickTranslate;
 
             HoverDwellSlider.Value = Math.Clamp(_config.HoverDwellMs, 0, 500);
             HoverDwellValueText.Text = $"{(int)HoverDwellSlider.Value} ms";
@@ -1481,10 +1621,19 @@ public partial class DrawerWindow : Window
             _ = UpdateEmbeddingIndexStatusUiAsync();
             DataRootPathBox.Text = _paths.RootDir;
             RefreshCacheSizeReadout();
+            _hasUnsavedSettingsEdits = false;
         }
         finally
         {
             _isPopulatingSettings = false;
+        }
+    }
+
+    private void OnAnySettingsInputChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_isPopulatingSettings && SettingsPanel.Visibility == Visibility.Visible)
+        {
+            _hasUnsavedSettingsEdits = true;
         }
     }
 
@@ -1806,62 +1955,21 @@ public partial class DrawerWindow : Window
     {
         try
         {
-            var cacheDir = Path.GetFullPath(_paths.CacheDir);
-            if (!Directory.Exists(cacheDir))
+            var cacheReport = _cacheMaintenanceService.ClearAll(includeOpenVinoBlobs: true);
+            var (prunedLlamaFiles, prunedLlamaBytes) = _localLlmAssetManager.PruneUnusedRuntimeFiles();
+
+            int totalDeleted = cacheReport.DeletedFiles + prunedLlamaFiles;
+            long totalFreed = cacheReport.FreedBytes + prunedLlamaBytes;
+
+            RefreshCacheSizeReadout();
+            if (totalDeleted == 0)
             {
-                RefreshCacheSizeReadout();
-                ShowStatus("缓存目录为空，无需清理", StatusSeverity.Info);
+                ShowStatus("缓存与冗余运行时文件均已清理，无需释放", StatusSeverity.Info);
                 return;
             }
 
-            string normalizedCachePrefix = Path.TrimEndingDirectorySeparator(cacheDir) + Path.DirectorySeparatorChar;
-            long freedBytes = 0;
-            int deletedFiles = 0;
-
-            foreach (var file in Directory.EnumerateFiles(cacheDir, "*", SearchOption.AllDirectories))
-            {
-                var fullFile = Path.GetFullPath(file);
-                if (!fullFile.StartsWith(normalizedCachePrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    long len = new FileInfo(fullFile).Length;
-                    File.Delete(fullFile);
-                    freedBytes += len;
-                    deletedFiles++;
-                }
-                catch
-                {
-                    // Skip files locked by external viewers.
-                }
-            }
-
-            foreach (var dir in Directory.EnumerateDirectories(cacheDir, "*", SearchOption.AllDirectories)
-                         .OrderByDescending(static d => d.Length))
-            {
-                var fullSubDir = Path.GetFullPath(dir);
-                if (!fullSubDir.StartsWith(normalizedCachePrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    if (!Directory.EnumerateFileSystemEntries(fullSubDir).Any())
-                    {
-                        Directory.Delete(fullSubDir, recursive: false);
-                    }
-                }
-                catch
-                {
-                }
-            }
-
-            RefreshCacheSizeReadout();
-            ShowStatus($"缓存清理完成：删除 {deletedFiles} 个临时文件，释放 {FormatBytes(freedBytes)}", StatusSeverity.Success);
+            string extra = prunedLlamaFiles > 0 ? $"（含 {prunedLlamaFiles} 个冗余 CLI 运行时文件）" : string.Empty;
+            ShowStatus($"清理完成：删除 {totalDeleted} 个文件{extra}，释放 {FormatBytes(totalFreed)}", StatusSeverity.Success);
         }
         catch (Exception ex)
         {
@@ -1873,27 +1981,10 @@ public partial class DrawerWindow : Window
     {
         try
         {
-            if (!Directory.Exists(_paths.CacheDir))
-            {
-                CacheSizeText.Text = "缓存占用：0 B";
-                return;
-            }
-
-            long totalBytes = 0;
-            int fileCount = 0;
-            foreach (var file in Directory.EnumerateFiles(_paths.CacheDir, "*", SearchOption.AllDirectories))
-            {
-                try
-                {
-                    totalBytes += new FileInfo(file).Length;
-                    fileCount++;
-                }
-                catch
-                {
-                }
-            }
-
-            CacheSizeText.Text = $"缓存占用：{FormatBytes(totalBytes)}（{fileCount} 个文件）";
+            var (fileCount, totalBytes) = _cacheMaintenanceService.MeasureCacheUsage();
+            CacheSizeText.Text = fileCount == 0
+                ? "缓存占用：0 B"
+                : $"缓存占用：{FormatBytes(totalBytes)}（{fileCount} 个文件）";
         }
         catch
         {
@@ -1972,7 +2063,6 @@ public partial class DrawerWindow : Window
             bool oldSemanticIndexingEnabled = _config.SemanticIndexingEnabled;
 
             _config.AiMode = LocalOnlyModeRadio.IsChecked == true ? AiMode.LocalOnly : AiMode.Hybrid;
-            _config.SchemeBLocalQuickTranslate = QuickTranslateCheckBox.IsChecked == true;
             _config.HoverDwellMs = (int)Math.Round(HoverDwellSlider.Value);
             _config.HideHandleInFullscreen = HideFullscreenCheckBox.IsChecked == true;
 
@@ -2196,27 +2286,83 @@ public partial class DrawerWindow : Window
     private sealed record LocalLlmBackendChoice(LocalLlmBackend Value, string DisplayName);
     private sealed record EmbeddingDeviceChoice(EmbeddingDevicePreference Value, string DisplayName);
 
-    public sealed record VaultCardViewModel(
-        VaultItem Item,
-        string Title,
-        string MetaSummary,
-        string DetailPreview,
-        bool HasDetailPreview,
-        string TagsDisplay,
-        bool HasTags,
-        string KindGlyph,
-        BitmapImage? Thumbnail,
-        bool HasThumbnail,
-        bool ShowGlyph,
-        bool IsMissing,
-        bool CanInteract,
-        bool CanLockCopy,
-        bool CanRelocate,
-        bool IsSemanticMatch,
-        string SemanticMatchLabel);
+    public sealed class VaultCardViewModel : INotifyPropertyChanged
+    {
+        private BitmapImage? _thumbnail;
+
+        public VaultCardViewModel(
+            VaultItem item,
+            string title,
+            string metaSummary,
+            string detailPreview,
+            bool hasDetailPreview,
+            string tagsDisplay,
+            bool hasTags,
+            string kindGlyph,
+            BitmapImage? thumbnail,
+            bool isMissing,
+            bool canInteract,
+            bool canLockCopy,
+            bool canRelocate,
+            bool isSemanticMatch,
+            string semanticMatchLabel)
+        {
+            Item = item;
+            Title = title;
+            MetaSummary = metaSummary;
+            DetailPreview = detailPreview;
+            HasDetailPreview = hasDetailPreview;
+            TagsDisplay = tagsDisplay;
+            HasTags = hasTags;
+            KindGlyph = kindGlyph;
+            _thumbnail = thumbnail;
+            IsMissing = isMissing;
+            CanInteract = canInteract;
+            CanLockCopy = canLockCopy;
+            CanRelocate = canRelocate;
+            IsSemanticMatch = isSemanticMatch;
+            SemanticMatchLabel = semanticMatchLabel;
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public VaultItem Item { get; }
+        public string Title { get; }
+        public string MetaSummary { get; }
+        public string DetailPreview { get; }
+        public bool HasDetailPreview { get; }
+        public string TagsDisplay { get; }
+        public bool HasTags { get; }
+        public string KindGlyph { get; }
+        public bool IsMissing { get; }
+        public bool CanInteract { get; }
+        public bool CanLockCopy { get; }
+        public bool CanRelocate { get; }
+        public bool IsSemanticMatch { get; }
+        public string SemanticMatchLabel { get; }
+
+        public BitmapImage? Thumbnail
+        {
+            get => _thumbnail;
+            set
+            {
+                if (!ReferenceEquals(_thumbnail, value))
+                {
+                    _thumbnail = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasThumbnail)));
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShowGlyph)));
+                }
+            }
+        }
+
+        public bool HasThumbnail => _thumbnail is not null;
+        public bool ShowGlyph => _thumbnail is null;
+    }
 
     public sealed class ClipboardCardViewModel : INotifyPropertyChanged
     {
+        private BitmapImage? _thumbnail;
         private bool _isExpanded;
         private string _editText;
 
@@ -2228,7 +2374,7 @@ public partial class DrawerWindow : Window
             bool isExpanded)
         {
             Entry = entry;
-            Thumbnail = thumbnail;
+            _thumbnail = thumbnail;
             ImageInfoText = $"图片 · {imageSizeText}";
             FileListSummary = fileListSummary;
             _isExpanded = isExpanded;
@@ -2238,7 +2384,20 @@ public partial class DrawerWindow : Window
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public ClipboardEntry Entry { get; }
-        public BitmapImage? Thumbnail { get; }
+
+        public BitmapImage? Thumbnail
+        {
+            get => _thumbnail;
+            set
+            {
+                if (!ReferenceEquals(_thumbnail, value))
+                {
+                    _thumbnail = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
         public string ImageInfoText { get; }
         public string FileListSummary { get; }
 
