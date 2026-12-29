@@ -14,7 +14,7 @@
     Path to ISCC.exe. Defaults to .caches\inno\app\ISCC.exe, then to a system-wide install.
 #>
 param(
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
     [string]$InnoSetupPath = ''
 )
 
@@ -55,17 +55,13 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'app') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'data') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'tools') | Out-Null
 
-# Only the win-x64 native set is usable; the other RID folders cost ~180 MB and never load.
-$ridDirs = @(
-    'browser-wasm', 'win-arm64', 'win-x86', 'osx-x64', 'osx-arm64',
-    'maccatalyst-arm64', 'maccatalyst-x64', 'linux-arm', 'linux-arm64', 'linux-armel', 'linux-mips64',
-    'linux-musl-arm', 'linux-musl-arm64', 'linux-musl-riscv64', 'linux-musl-s390x', 'linux-musl-x64',
-    'linux-ppc64le', 'linux-riscv64', 'linux-s390x', 'linux-x64', 'linux-x86'
-)
-
-$robocopyArgs = @($PublishedApp, (Join-Path $Stage 'app'), '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XF', '*.pdb')
-foreach ($rid in $ridDirs) {
-    $robocopyArgs += @('/XD', (Join-Path $PublishedApp "runtimes\$rid"))
+# Defensive staging guard: copy app\ excluding any stray .pdb or non-win-x64 RID directories.
+$robocopyArgs = @($PublishedApp, (Join-Path $Stage 'app'), '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XF', '*.pdb', 'onnxruntime.lib')
+$publishedRuntimes = Join-Path $PublishedApp 'runtimes'
+if (Test-Path -LiteralPath $publishedRuntimes -PathType Container) {
+    Get-ChildItem -LiteralPath $publishedRuntimes -Directory | Where-Object { $_.Name -ine 'win-x64' } | ForEach-Object {
+        $robocopyArgs += @('/XD', $_.FullName)
+    }
 }
 
 & robocopy @robocopyArgs | Out-Null

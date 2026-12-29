@@ -74,14 +74,47 @@ try {
                 throw "AiWorker project not found at '$WorkerProject'."
             }
 
-            & dotnet publish $ShellProject -c $Configuration -o $AppDir
+            & dotnet publish $ShellProject -c $Configuration -r win-x64 --no-self-contained -o $AppDir
             if ($LASTEXITCODE -ne 0) {
                 exit $LASTEXITCODE
             }
 
-            & dotnet publish $WorkerProject -c $Configuration -o $AppDir
+            & dotnet publish $WorkerProject -c $Configuration -r win-x64 --no-self-contained -o $AppDir
             if ($LASTEXITCODE -ne 0) {
                 exit $LASTEXITCODE
+            }
+
+            # Strip unused non-win-x64 RID native directories if emitted by transitive targets.
+            $RuntimesDir = Join-Path $AppDir 'runtimes'
+            if (Test-Path -LiteralPath $RuntimesDir -PathType Container) {
+                Get-ChildItem -LiteralPath $RuntimesDir -Directory | Where-Object { $_.Name -ine 'win-x64' } | Remove-Item -Recurse -Force
+            }
+
+            # Strip debug symbols, static link libraries, redundant older DirectML redist (Win11 ships newer inbox
+            # System32\DirectML.dll 1.15.6+), and unused OpenVINO frontends/plugins in Release publish.
+            # Mandatory keep list: openvino.dll, openvino_c.dll, openvino_onnx_frontend.dll,
+            # openvino_intel_npu_plugin.dll, openvino_intel_gpu_plugin.dll, openvino_intel_cpu_plugin.dll,
+            # cache.json, tbb*.dll, onnxruntime*.dll, e_sqlite3.dll.
+            if ($Configuration -ieq 'Release') {
+                Get-ChildItem -LiteralPath $AppDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue | Remove-Item -Force
+                Get-ChildItem -LiteralPath $AppDir -Recurse -File -Filter 'onnxruntime.lib' -ErrorAction SilentlyContinue | Remove-Item -Force
+
+                $UnusedNativeBinaries = @(
+                    'DirectML.dll',
+                    'DirectML.Debug.dll',
+                    'openvino_ir_frontend.dll',
+                    'openvino_tensorflow_frontend.dll',
+                    'openvino_pytorch_frontend.dll',
+                    'openvino_paddle_frontend.dll',
+                    'openvino_tensorflow_lite_frontend.dll',
+                    'openvino_auto_plugin.dll',
+                    'openvino_hetero_plugin.dll',
+                    'openvino_auto_batch_plugin.dll'
+                )
+
+                foreach ($dllName in $UnusedNativeBinaries) {
+                    Get-ChildItem -LiteralPath $AppDir -Recurse -File -Filter $dllName -ErrorAction SilentlyContinue | Remove-Item -Force
+                }
             }
 
             $PublishedExe = Join-Path $AppDir 'EdgeSense.Shell.exe'
