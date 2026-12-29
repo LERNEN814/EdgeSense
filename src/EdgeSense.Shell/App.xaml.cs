@@ -31,13 +31,17 @@ namespace EdgeSense.Shell;
 
 public partial class App : Application
 {
+    private static readonly TimeSpan HeavyWindowIdleRecycleDelay = TimeSpan.FromSeconds(60);
+
     private System.Threading.Timer? _smokeWatchdog;
+    private Mutex? _singleInstanceMutex;
     private WinForms.NotifyIcon? _trayIcon;
     private WinForms.ContextMenuStrip? _trayMenu;
     private Drawing.Icon? _trayIconHandle;
     private WinForms.ToolStripMenuItem? _screenshotMenuItem;
     private WinForms.ToolStripMenuItem? _drawerMenuItem;
 
+    private readonly DrawerSessionState _drawerSessionState = new();
     private EdgeSensePaths? _paths;
     private ConfigStore? _configStore;
     private EdgeSenseConfig? _config;
@@ -68,6 +72,10 @@ public partial class App : Application
     private Win32ClipboardListener? _clipboardListener;
     private GlobalHotkeyManager? _hotkeyManager;
     private CancellationTokenSource? _catchUpIndexCts;
+    private CancellationTokenSource? _cacheMaintenanceCts;
+    private DispatcherTimer? _idleRecycleTimer;
+    private long _drawerHiddenSinceTimestamp;
+    private long _overlayHiddenSinceTimestamp;
 
     private IntPtr _lastExternalForegroundHwnd;
     private bool _cleanedUp;
@@ -115,6 +123,20 @@ public partial class App : Application
         }
 
         _paths = new EdgeSensePaths(rootDir);
+
+        if (!options.IsSmokeTest)
+        {
+            var mutex = new Mutex(initiallyOwned: true, _paths.GetSingleInstanceMutexName(), out bool createdNew);
+            if (!createdNew)
+            {
+                mutex.Dispose();
+                Environment.Exit(0);
+                return;
+            }
+
+            _singleInstanceMutex = mutex;
+        }
+
         _paths.EnsureCreated();
 
         _configStore = new ConfigStore(_paths);
@@ -201,7 +223,9 @@ public partial class App : Application
         }
         else
         {
+            StartIdleWindowRecycler();
             ScheduleSemanticCatchUpScan();
+            ScheduleBackgroundCacheMaintenance();
         }
     }
 
@@ -542,7 +566,8 @@ public partial class App : Application
         return hwnd == GetWindowHandle(_handleWindow) ||
                hwnd == GetWindowHandle(_quickMenuWindow) ||
                hwnd == GetWindowHandle(_drawerWindow) ||
-               hwnd == GetWindowHandle(_overlayWindow);
+               hwnd == GetWindowHandle(_overlayWindow) ||
+               hwnd == GetWindowHandle(_bgmCaptureWindow);
     }
 
     private static IntPtr GetWindowHandle(Window? window) =>
@@ -583,18 +608,28 @@ public partial class App : Application
             },
             onOpenSettingsRequested: () => OpenDrawerTab(DrawerTab.Settings),
             onVaultItemCreated: id => _vaultSemanticIndexer?.EnqueueItem(id));
+        _overlayWindow.IsVisibleChanged += OnOverlayIsVisibleChanged;
         _overlayWindow.Closed += OnOverlayClosed;
         return _overlayWindow;
+    }
+
+    private void OnOverlayIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        _overlayHiddenSinceTimestamp = _overlayWindow?.IsVisible == true
+            ? 0
+            : Stopwatch.GetTimestamp();
     }
 
     private void OnOverlayClosed(object? sender, EventArgs e)
     {
         if (sender is ScreenshotOverlayWindow overlay)
         {
+            overlay.IsVisibleChanged -= OnOverlayIsVisibleChanged;
             overlay.Closed -= OnOverlayClosed;
             if (ReferenceEquals(_overlayWindow, overlay))
             {
                 _overlayWindow = null;
+                _overlayHiddenSinceTimestamp = 0;
             }
         }
     }
@@ -660,7 +695,8 @@ public partial class App : Application
             _embeddingModelManager,
             _vaultEmbeddingStore,
             _vaultSemanticIndexer,
-            onVaultItemCreated: id => _vaultSemanticIndexer?.EnqueueItem(id));
+            onVaultItemCreated: id => _vaultSemanticIndexer?.EnqueueItem(id),
+            sessionState: _drawerSessionState);
 
         _drawerWindow.SettingsApplied += OnDrawerSettingsApplied;
         _drawerWindow.HandleResetRequested += OnDrawerHandleResetRequested;
@@ -689,10 +725,13 @@ public partial class App : Application
 
     private void OnDrawerIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
+        bool isVisible = _drawerWindow?.IsVisible == true;
         if (_handleWindow is not null)
         {
-            _handleWindow.SuppressHoverOpen = _drawerWindow?.IsVisible == true;
+            _handleWindow.SuppressHoverOpen = isVisible;
         }
+
+        _drawerHiddenSinceTimestamp = isVisible ? 0 : Stopwatch.GetTimestamp();
     }
 
     private void OnDrawerClosed(object? sender, EventArgs e)
@@ -707,7 +746,37 @@ public partial class App : Application
             if (ReferenceEquals(_drawerWindow, drawer))
             {
                 _drawerWindow = null;
+                _drawerHiddenSinceTimestamp = 0;
             }
+        }
+    }
+
+    private void StartIdleWindowRecycler()
+    {
+        _idleRecycleTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(15)
+        };
+        _idleRecycleTimer.Tick += OnIdleRecycleTick;
+        _idleRecycleTimer.Start();
+    }
+
+    private void OnIdleRecycleTick(object? sender, EventArgs e)
+    {
+        if (_drawerWindow is { IsBusyForIdleRecycle: false } drawer &&
+            _drawerHiddenSinceTimestamp != 0 &&
+            Stopwatch.GetElapsedTime(_drawerHiddenSinceTimestamp) >= HeavyWindowIdleRecycleDelay)
+        {
+            _drawerHiddenSinceTimestamp = 0;
+            drawer.ForceClose();
+        }
+
+        if (_overlayWindow is { IsBusyForIdleRecycle: false } overlay &&
+            _overlayHiddenSinceTimestamp != 0 &&
+            Stopwatch.GetElapsedTime(_overlayHiddenSinceTimestamp) >= HeavyWindowIdleRecycleDelay)
+        {
+            _overlayHiddenSinceTimestamp = 0;
+            overlay.ForceClose();
         }
     }
 
@@ -740,6 +809,20 @@ public partial class App : Application
 
         _smokeWatchdog?.Dispose();
         _smokeWatchdog = null;
+
+        if (_idleRecycleTimer is not null)
+        {
+            _idleRecycleTimer.Stop();
+            _idleRecycleTimer.Tick -= OnIdleRecycleTick;
+            _idleRecycleTimer = null;
+        }
+
+        if (_cacheMaintenanceCts is not null)
+        {
+            try { _cacheMaintenanceCts.Cancel(); } catch { }
+            _cacheMaintenanceCts.Dispose();
+            _cacheMaintenanceCts = null;
+        }
 
         if (_hotkeyManager is not null)
         {
@@ -909,6 +992,50 @@ public partial class App : Application
 
         _trayIconHandle?.Dispose();
         _trayIconHandle = null;
+
+        if (_singleInstanceMutex is not null)
+        {
+            try
+            {
+                _singleInstanceMutex.ReleaseMutex();
+            }
+            catch
+            {
+            }
+
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+        }
+    }
+
+    private void ScheduleBackgroundCacheMaintenance()
+    {
+        if (_paths is null)
+        {
+            return;
+        }
+
+        var paths = _paths;
+        var cts = new CancellationTokenSource();
+        _cacheMaintenanceCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), cts.Token).ConfigureAwait(false);
+                if (!cts.Token.IsCancellationRequested)
+                {
+                    new CacheMaintenanceService(paths).RunMaintenance();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                // Best-effort background cache governance.
+            }
+        }, cts.Token);
     }
 
     private void ScheduleSemanticCatchUpScan()

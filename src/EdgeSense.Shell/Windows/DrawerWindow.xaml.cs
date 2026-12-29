@@ -2209,30 +2209,6 @@ public partial class DrawerWindow : Window
 
     // ==================== HELPERS & VIEWMODELS ====================
 
-    private static BitmapImage? LoadThumbnailSafe(string? fullPath)
-    {
-        if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
-        {
-            return null;
-        }
-
-        try
-        {
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.DecodePixelWidth = 96;
-            bmp.UriSource = new Uri(fullPath, UriKind.Absolute);
-            bmp.EndInit();
-            bmp.Freeze();
-            return bmp;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private static bool IsInteractiveDescendant(DependencyObject? source, DependencyObject? root)
     {
         var current = source;

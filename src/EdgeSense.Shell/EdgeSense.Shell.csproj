@@ -5,6 +5,7 @@
     <RootNamespace>EdgeSense.Shell</RootNamespace>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- WPF host owns PerMonitorV2 DPI awareness via app.manifest; suppress WinForms WFO0003 analyzer warning. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>

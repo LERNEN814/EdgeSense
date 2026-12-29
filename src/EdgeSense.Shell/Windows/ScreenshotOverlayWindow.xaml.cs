@@ -10,6 +10,7 @@ using System.Windows.Shapes;
 using EdgeSense.Core.Ai;
 using EdgeSense.Core.Config;
 using EdgeSense.Core.Ipc;
+using EdgeSense.Core.Motion;
 using EdgeSense.Core.Ocr;
 using EdgeSense.Core.Search;
 using EdgeSense.Core.Vault;
@@ -53,6 +54,7 @@ public partial class ScreenshotOverlayWindow : Window
     private readonly Action<long>? _onVaultItemCreated;
 
     private readonly List<AiChatMessage> _chatHistory = new();
+    private readonly List<Rectangle> _highlightPool = new();
 
     private CapturedFrame? _frame;
     private OcrDocumentResult? _ocrResult;
@@ -63,10 +65,15 @@ public partial class ScreenshotOverlayWindow : Window
     private DragMode _dragMode;
     private bool _isDragging;
     private Point _dragStartDip;
+    private Point _pendingDragPosDip;
+    private bool _hasPendingDragVisualUpdate;
+    private bool _dragRenderHookAttached;
     private OcrNormalizedRect? _textStartAnchor;
     private string _selectedText = string.Empty;
     private OcrNormalizedRect? _selectedRegion;
     private Rect _lastSelectionBoundsDip;
+    private string _lastDimensionBadgeText = string.Empty;
+    private Size _lastDimensionBadgeSize;
 
     private string? _activeSystemPrompt;
     private string _activeCardTitle = "AI 助手";
@@ -74,6 +81,8 @@ public partial class ScreenshotOverlayWindow : Window
     private bool _isBusyAction;
     private bool _isApplyingPlacement;
     private bool _allowClose;
+
+    public bool IsBusyForIdleRecycle => IsVisible || _isAiStreaming || _isBusyAction;
 
     public ScreenshotOverlayWindow(
         Func<EdgeSenseConfig> getConfig,
@@ -239,6 +248,12 @@ public partial class ScreenshotOverlayWindow : Window
 
     private async Task<OcrDocumentResult?> RunOcrBackgroundAsync(CapturedFrame frame, CancellationToken ct)
     {
+        using var pixelLease = frame.TryAcquirePixelLease();
+        if (pixelLease is null)
+        {
+            return null;
+        }
+
         try
         {
             var config = _getConfig() ?? new EdgeSenseConfig();
@@ -408,6 +423,41 @@ public partial class ScreenshotOverlayWindow : Window
             return;
         }
 
+        _pendingDragPosDip = pos;
+        _hasPendingDragVisualUpdate = true;
+        AttachDragRenderHook();
+    }
+
+    private void AttachDragRenderHook()
+    {
+        if (!_dragRenderHookAttached)
+        {
+            CompositionTarget.Rendering += OnCoalescedDragRendering;
+            _dragRenderHookAttached = true;
+        }
+    }
+
+    private void StopPendingDragCoalescing()
+    {
+        _hasPendingDragVisualUpdate = false;
+        if (_dragRenderHookAttached)
+        {
+            CompositionTarget.Rendering -= OnCoalescedDragRendering;
+            _dragRenderHookAttached = false;
+        }
+    }
+
+    private void OnCoalescedDragRendering(object? sender, EventArgs e)
+    {
+        if (!_isDragging || !_hasPendingDragVisualUpdate || _frame is null)
+        {
+            StopPendingDragCoalescing();
+            return;
+        }
+
+        _hasPendingDragVisualUpdate = false;
+        var pos = _pendingDragPosDip;
+
         if (_dragMode == DragMode.TextSelection && _ocrResult is not null && _textStartAnchor is not null)
         {
             var endAnchor = BuildEndAnchor(pos);
@@ -423,6 +473,7 @@ public partial class ScreenshotOverlayWindow : Window
 
     private void OnInteractionMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        StopPendingDragCoalescing();
         if (!_isDragging)
         {
             return;
@@ -1010,8 +1061,31 @@ public partial class ScreenshotOverlayWindow : Window
         AiCardStatusText.Text = "生成中...";
 
         var baseText = appendSeparator ? AiResponseTextBox.Text : string.Empty;
+        if (!appendSeparator)
+        {
+            AiResponseTextBox.Text = string.Empty;
+        }
+
         var replyBuilder = new StringBuilder();
         bool completedWithOutput = false;
+
+        using var streamBuffer = new StreamingTextBuffer(
+            Dispatcher,
+            delta =>
+            {
+                if (!ReferenceEquals(_aiCts, localCts) || ct.IsCancellationRequested || !IsVisible)
+                {
+                    return;
+                }
+
+                bool stickToBottom = AiResponseScroll.ScrollableHeight <= 1.0 ||
+                                     AiResponseScroll.VerticalOffset >= AiResponseScroll.ScrollableHeight - 28.0;
+                AiResponseTextBox.AppendText(delta);
+                if (stickToBottom)
+                {
+                    AiResponseScroll.ScrollToEnd();
+                }
+            });
 
         try
         {
@@ -1024,14 +1098,15 @@ public partial class ScreenshotOverlayWindow : Window
                 }
 
                 replyBuilder.Append(chunk);
-                AiResponseTextBox.Text = baseText + replyBuilder;
-                AiResponseScroll.ScrollToEnd();
+                streamBuffer.Enqueue(chunk);
             }
 
             if (!ReferenceEquals(_aiCts, localCts) || ct.IsCancellationRequested || !IsVisible)
             {
                 return completedWithOutput;
             }
+
+            streamBuffer.FlushNow();
 
             if (replyBuilder.Length > 0)
             {
@@ -1047,10 +1122,12 @@ public partial class ScreenshotOverlayWindow : Window
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            streamBuffer.FlushNow();
             // Cancelled cleanly by Esc, right-click, card close, or new request.
         }
         catch (LocalLlmNotReadyException)
         {
+            streamBuffer.FlushNow();
             if (ReferenceEquals(_aiCts, localCts) && !ct.IsCancellationRequested && IsVisible)
             {
                 AiCardStatusText.Text = "本地模型未就绪";
@@ -1065,6 +1142,7 @@ public partial class ScreenshotOverlayWindow : Window
         }
         catch (Exception ex)
         {
+            streamBuffer.FlushNow();
             if (ReferenceEquals(_aiCts, localCts) && !ct.IsCancellationRequested && IsVisible)
             {
                 AiCardStatusText.Text = "请求失败";
@@ -1149,6 +1227,7 @@ public partial class ScreenshotOverlayWindow : Window
                 double progress = 1.0 - Math.Clamp(Math.Abs(y) / PillSlideOffsetDip, 0.0, 1.0);
                 ActionPillBorder.Opacity = 0.25 + 0.75 * progress;
             },
+            SpringPresets.SnappyOpen,
             onSettled: () =>
             {
                 ActionPillTransform.Y = 0.0;
@@ -1212,6 +1291,7 @@ public partial class ScreenshotOverlayWindow : Window
                 double progress = 1.0 - Math.Clamp(Math.Abs(y) / CardSlideOffsetDip, 0.0, 1.0);
                 AiCardBorder.Opacity = 0.25 + 0.75 * progress;
             },
+            SpringPresets.SnappyOpen,
             onSettled: () =>
             {
                 AiCardTransform.Y = 0.0;
@@ -1307,26 +1387,52 @@ public partial class ScreenshotOverlayWindow : Window
 
     private void RenderTextHighlights(IReadOnlyList<OcrNormalizedRect> spans)
     {
-        TextHighlightCanvas.Children.Clear();
-        if (spans.Count == 0)
+        int needed = spans.Count;
+        if (needed == 0)
         {
+            HidePooledHighlights();
             return;
         }
 
         var (cw, ch) = GetCanvasSize();
-        foreach (var span in spans)
+        for (int i = 0; i < needed; i++)
         {
-            var rect = new Rectangle
+            var span = spans[i];
+            Rectangle rect;
+            if (i < _highlightPool.Count)
             {
-                Fill = TextHighlightBrush,
-                RadiusX = 2.0,
-                RadiusY = 2.0,
-                Width = Math.Max(2.0, span.Width * cw),
-                Height = Math.Max(2.0, span.Height * ch)
-            };
+                rect = _highlightPool[i];
+            }
+            else
+            {
+                rect = new Rectangle
+                {
+                    Fill = TextHighlightBrush,
+                    RadiusX = 2.0,
+                    RadiusY = 2.0
+                };
+                _highlightPool.Add(rect);
+                TextHighlightCanvas.Children.Add(rect);
+            }
+
+            rect.Width = Math.Max(2.0, span.Width * cw);
+            rect.Height = Math.Max(2.0, span.Height * ch);
             Canvas.SetLeft(rect, span.X * cw);
             Canvas.SetTop(rect, span.Y * ch);
-            TextHighlightCanvas.Children.Add(rect);
+            rect.Visibility = Visibility.Visible;
+        }
+
+        for (int i = needed; i < _highlightPool.Count; i++)
+        {
+            _highlightPool[i].Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void HidePooledHighlights()
+    {
+        for (int i = 0; i < _highlightPool.Count; i++)
+        {
+            _highlightPool[i].Visibility = Visibility.Collapsed;
         }
     }
 
@@ -1401,12 +1507,18 @@ public partial class ScreenshotOverlayWindow : Window
         {
             int pxW = Math.Max(1, (int)Math.Round(w / cw * frame.WidthPx));
             int pxH = Math.Max(1, (int)Math.Round(h / ch * frame.HeightPx));
-            DimensionBadgeText.Text = $"{pxW} × {pxH} px";
+            string badgeText = $"{pxW} × {pxH} px";
             DimensionBadge.Visibility = Visibility.Visible;
-            DimensionBadge.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (!string.Equals(badgeText, _lastDimensionBadgeText, StringComparison.Ordinal))
+            {
+                _lastDimensionBadgeText = badgeText;
+                DimensionBadgeText.Text = badgeText;
+                DimensionBadge.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                _lastDimensionBadgeSize = DimensionBadge.DesiredSize;
+            }
 
-            double badgeW = DimensionBadge.DesiredSize.Width;
-            double badgeH = DimensionBadge.DesiredSize.Height;
+            double badgeW = _lastDimensionBadgeSize.Width;
+            double badgeH = _lastDimensionBadgeSize.Height;
             double badgeX = Math.Clamp(left, 6.0, Math.Max(6.0, cw - badgeW - 6.0));
             double badgeY = top >= badgeH + 10.0 ? top - badgeH - 6.0 : top + 6.0;
             Canvas.SetLeft(DimensionBadge, badgeX);
@@ -1438,12 +1550,13 @@ public partial class ScreenshotOverlayWindow : Window
 
         RegionBoxBorder.Visibility = Visibility.Collapsed;
         DimensionBadge.Visibility = Visibility.Collapsed;
-        TextHighlightCanvas.Children.Clear();
+        HidePooledHighlights();
         UpdateIdleDimmer();
     }
 
     private void ResetInteractionState(bool clearFrame)
     {
+        StopPendingDragCoalescing();
         _isDragging = false;
         _dragMode = DragMode.None;
         _textStartAnchor = null;
@@ -1468,8 +1581,10 @@ public partial class ScreenshotOverlayWindow : Window
             CancelAndDisposeCts(ref _ocrCts);
             _ocrTask = null;
             _ocrResult = null;
+            var oldFrame = _frame;
             _frame = null;
             CaptureImage.Source = null;
+            oldFrame?.Dispose();
         }
     }
 

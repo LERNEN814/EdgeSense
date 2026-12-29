@@ -90,91 +90,110 @@ public partial class DrawerWindow
 
         OcrDocumentResult? ocrResult = null;
         string? ocrError = null;
+        byte[]? pngBytes = null;
+        int frameWidthPx = frame.WidthPx;
+        int frameHeightPx = frame.HeightPx;
+        bool attachVisionImage = false;
+        var promptBuilder = new StringBuilder();
+
         try
         {
-            ocrResult = await _aiWorkerClient.RunOcrAsync(
-                frame.BgraPixels,
-                frame.WidthPx,
-                frame.HeightPx,
-                frame.StrideBytes,
-                _config.OcrDevicePreference,
-                ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            if (ReferenceEquals(_aiSummaryCts, localCts))
+            using (var pixelLease = frame.TryAcquirePixelLease())
             {
-                SetAiStreamingUiState(isStreaming: false, statusText: "已取消");
+                if (pixelLease is not null)
+                {
+                    try
+                    {
+                        ocrResult = await _aiWorkerClient.RunOcrAsync(
+                            frame.BgraPixels,
+                            frameWidthPx,
+                            frameHeightPx,
+                            frame.StrideBytes,
+                            _config.OcrDevicePreference,
+                            ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        if (ReferenceEquals(_aiSummaryCts, localCts))
+                        {
+                            SetAiStreamingUiState(isStreaming: false, statusText: "已取消");
+                        }
+
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        ocrError = ex.Message;
+                    }
+                }
             }
 
-            return;
-        }
-        catch (Exception ex)
-        {
-            ocrError = ex.Message;
-        }
+            if (!ReferenceEquals(_aiSummaryCts, localCts) || ct.IsCancellationRequested)
+            {
+                return;
+            }
 
-        if (!ReferenceEquals(_aiSummaryCts, localCts) || ct.IsCancellationRequested)
-        {
-            return;
-        }
+            string ocrText = string.Empty;
+            if (ocrResult is { Lines.Count: > 0 })
+            {
+                var sortedLines = OcrPostProcessor.SortReadingOrder(ocrResult.Lines);
+                ocrText = string.Join(
+                    "\n",
+                    sortedLines.Select(static line => line.Text).Where(static text => !string.IsNullOrWhiteSpace(text)));
+            }
 
-        string ocrText = string.Empty;
-        if (ocrResult is { Lines.Count: > 0 })
-        {
-            var sortedLines = OcrPostProcessor.SortReadingOrder(ocrResult.Lines);
-            ocrText = string.Join(
-                "\n",
-                sortedLines.Select(static line => line.Text).Where(static text => !string.IsNullOrWhiteSpace(text)));
-        }
+            bool cloudActive = _aiChatRouter.IsCloudPrimaryActive(_config);
+            attachVisionImage = (cloudActive && _config.CloudVisionEnabled)
+                || ((!cloudActive || _config.FallbackToLocalOnCloudError)
+                    && _config.LocalVisionEnabled
+                    && _localLlmAssetManager.ResolveEffectiveMmprojPath(_config) is not null);
 
-        bool cloudActive = _aiChatRouter.IsCloudPrimaryActive(_config);
-        bool attachVisionImage = (cloudActive && _config.CloudVisionEnabled)
-            || ((!cloudActive || _config.FallbackToLocalOnCloudError)
-                && _config.LocalVisionEnabled
-                && _localLlmAssetManager.ResolveEffectiveMmprojPath(_config) is not null);
+            if (string.IsNullOrWhiteSpace(ocrText) &&
+                !attachVisionImage &&
+                (cloudActive || _localLlmAssetManager.AreLocalAssetsReady(_config)))
+            {
+                string reason = ocrError is not null
+                    ? $"本地 OCR 文字提取失败：{ocrError}"
+                    : "当前窗口未识别到有效文字。";
 
-        if (string.IsNullOrWhiteSpace(ocrText) &&
-            !attachVisionImage &&
-            (cloudActive || _localLlmAssetManager.AreLocalAssetsReady(_config)))
-        {
-            string reason = ocrError is not null
-                ? $"本地 OCR 文字提取失败：{ocrError}"
-                : "当前窗口未识别到有效文字。";
+                AiSourceMetaText.Text = $"{frameWidthPx} × {frameHeightPx} px · OCR 未提取到可用文本";
+                AiConversationTextBox.Text =
+                    $"{reason}\n\n当前未开启多模态视觉理解（或缺少 mmproj 视觉投影文件），暂无法仅凭图像总结页面内容。\n请在「⚙ 设置」中启用视觉理解或下载 PP-OCRv4 模型后重试。";
+                SyncAiAssistantToSession();
+                SetAiStreamingUiState(isStreaming: false, statusText: ocrError is not null ? "OCR 不可用" : "未检测到文字");
+                return;
+            }
 
-            AiSourceMetaText.Text = $"{frame.WidthPx} × {frame.HeightPx} px · OCR 未提取到可用文本";
-            AiConversationTextBox.Text =
-                $"{reason}\n\n当前未开启多模态视觉理解（或缺少 mmproj 视觉投影文件），暂无法仅凭图像总结页面内容。\n请在「⚙ 设置」中启用视觉理解或下载 PP-OCRv4 模型后重试。";
-            SetAiStreamingUiState(isStreaming: false, statusText: ocrError is not null ? "OCR 不可用" : "未检测到文字");
-            return;
-        }
-
-        var promptBuilder = new StringBuilder();
-        promptBuilder.AppendLine("请对以下当前窗口内容进行结构化总结，格式要求：");
-        promptBuilder.AppendLine("1. 核心结论（3~5 条精炼要点）");
-        promptBuilder.AppendLine("2. 关键细节（重要数据、步骤、实体或待办信息）");
-        promptBuilder.AppendLine();
-        promptBuilder.AppendLine($"窗口标题：{windowTitle}");
-        promptBuilder.AppendLine($"画面尺寸：{frame.WidthPx} × {frame.HeightPx} px");
-
-        if (!string.IsNullOrWhiteSpace(ocrText))
-        {
+            promptBuilder.AppendLine("请对以下当前窗口内容进行结构化总结，格式要求：");
+            promptBuilder.AppendLine("1. 核心结论（3~5 条精炼要点）");
+            promptBuilder.AppendLine("2. 关键细节（重要数据、步骤、实体或待办信息）");
             promptBuilder.AppendLine();
-            promptBuilder.AppendLine("提取到的窗口文字（按阅读顺序）：");
-            promptBuilder.AppendLine(ocrText);
-        }
-        else
-        {
-            promptBuilder.AppendLine();
-            promptBuilder.AppendLine(
-                $"（本地 OCR 未提取到有效文字{(ocrError is not null ? $"：{ocrError}" : string.Empty)}，请结合附带的窗口截图进行理解与总结。）");
-        }
+            promptBuilder.AppendLine($"窗口标题：{windowTitle}");
+            promptBuilder.AppendLine($"画面尺寸：{frameWidthPx} × {frameHeightPx} px");
 
-        byte[]? pngBytes = attachVisionImage ? frame.EncodeVisionPng(1280) : null;
+            if (!string.IsNullOrWhiteSpace(ocrText))
+            {
+                promptBuilder.AppendLine();
+                promptBuilder.AppendLine("提取到的窗口文字（按阅读顺序）：");
+                promptBuilder.AppendLine(ocrText);
+            }
+            else
+            {
+                promptBuilder.AppendLine();
+                promptBuilder.AppendLine(
+                    $"（本地 OCR 未提取到有效文字{(ocrError is not null ? $"：{ocrError}" : string.Empty)}，请结合附带的窗口截图进行理解与总结。）");
+            }
+
+            pngBytes = attachVisionImage ? frame.EncodeVisionPng(1280) : null;
+        }
+        finally
+        {
+            frame.Dispose();
+        }
 
         AiSourceMetaText.Text = ocrResult is not null
-            ? $"{frame.WidthPx} × {frame.HeightPx} px · OCR {ocrResult.Lines.Count} 行 ({ocrResult.DeviceUsed}){(attachVisionImage ? " + 视觉" : string.Empty)}"
-            : $"{frame.WidthPx} × {frame.HeightPx} px · {(attachVisionImage ? "仅视觉图像" : "无文字上下文")}";
+            ? $"{frameWidthPx} × {frameHeightPx} px · OCR {ocrResult.Lines.Count} 行 ({ocrResult.DeviceUsed}){(attachVisionImage ? " + 视觉" : string.Empty)}"
+            : $"{frameWidthPx} × {frameHeightPx} px · {(attachVisionImage ? "仅视觉图像" : "无文字上下文")}";
 
         _aiChatHistory.Add(new AiChatMessage("user", promptBuilder.ToString(), pngBytes));
         _hasActivePageContext = true;

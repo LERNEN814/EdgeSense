@@ -145,6 +145,25 @@ public sealed class V2CoreInfraTests : IDisposable
         Assert.Equal(string.Empty, coalescer.Drain());
     }
 
+    [Fact]
+    public void EdgeSensePaths_GetSingleInstanceMutexName_IsDeterministicAndRootScoped()
+    {
+        var rootA = CreateTempRoot();
+        var rootB = CreateTempRoot();
+
+        var pathsA1 = new EdgeSensePaths(rootA);
+        var pathsA2 = new EdgeSensePaths(rootA.ToLowerInvariant() + Path.DirectorySeparatorChar);
+        var pathsB = new EdgeSensePaths(rootB);
+
+        var mutexA1 = pathsA1.GetSingleInstanceMutexName();
+        var mutexA2 = pathsA2.GetSingleInstanceMutexName();
+        var mutexB = pathsB.GetSingleInstanceMutexName();
+
+        Assert.StartsWith(@"Local\EdgeSense_SingleInstance_", mutexA1, StringComparison.Ordinal);
+        Assert.Equal(mutexA1, mutexA2);
+        Assert.NotEqual(mutexA1, mutexB);
+    }
+
     private string CreateTempRoot()
     {
         var repoRoot = EdgeSensePaths.DetectRootDir(AppContext.BaseDirectory);

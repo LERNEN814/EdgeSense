@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace EdgeSense.Core.Paths;
 
 /// <summary>
@@ -66,6 +69,18 @@ public sealed class EdgeSensePaths
     public string OpenVinoCacheDir { get; }
     public string LogsDir { get; }
     public string ConfigPath { get; }
+
+    /// <summary>
+    /// Returns a deterministic user-local Win32 Mutex name scoped to <see cref="RootDir"/>
+    /// so duplicate launches from the same portable root are prevented while isolated test roots stay independent.
+    /// </summary>
+    public string GetSingleInstanceMutexName()
+    {
+        var normalized = NormalizePath(RootDir).ToUpperInvariant();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        var shortHex = Convert.ToHexString(hash.AsSpan(0, 4)).ToLowerInvariant();
+        return $@"Local\EdgeSense_SingleInstance_{shortHex}";
+    }
 
     /// <summary>
     /// Ensures all runtime data directories exist under <see cref="DataDir"/> and <see cref="RuntimeDir"/>.

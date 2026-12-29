@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using EdgeSense.Core.Memory;
 using EdgeSense.Core.Motion;
 using EdgeSense.Core.Ocr;
 using EdgeSense.Shell.Interop;
@@ -13,19 +15,49 @@ using WinForms = System.Windows.Forms;
 namespace EdgeSense.Shell.Capture;
 
 /// <summary>
-/// Holds a raw BGRA32 screen capture along with a frozen WPF <see cref="BitmapSource"/>
-/// and lazy on-demand PNG encoders for full-frame or cropped exports.
+/// Holds a raw BGRA32 screen capture backed by deterministic unmanaged memory (<see cref="NativePixelBuffer"/>)
+/// along with a frozen WPF <see cref="BitmapSource"/> and lazy on-demand PNG encoders.
 /// </summary>
-public sealed record CapturedFrame(
-    MonitorLayoutHelper.ResolvedMonitorLayout Layout,
-    Drawing.Rectangle PhysicalBoundsPx,
-    BitmapSource Image,
-    byte[] BgraPixels,
-    int WidthPx,
-    int HeightPx,
-    int StrideBytes,
-    string? WindowTitle)
+public sealed class CapturedFrame : IDisposable
 {
+    public CapturedFrame(
+        MonitorLayoutHelper.ResolvedMonitorLayout layout,
+        Drawing.Rectangle physicalBoundsPx,
+        BitmapSource image,
+        NativePixelBuffer pixelBuffer,
+        int widthPx,
+        int heightPx,
+        int strideBytes,
+        string? windowTitle)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(image);
+        ArgumentNullException.ThrowIfNull(pixelBuffer);
+
+        Layout = layout;
+        PhysicalBoundsPx = physicalBoundsPx;
+        Image = image;
+        PixelBuffer = pixelBuffer;
+        WidthPx = widthPx;
+        HeightPx = heightPx;
+        StrideBytes = strideBytes;
+        WindowTitle = windowTitle;
+    }
+
+    public MonitorLayoutHelper.ResolvedMonitorLayout Layout { get; }
+    public Drawing.Rectangle PhysicalBoundsPx { get; }
+    public BitmapSource Image { get; }
+    public NativePixelBuffer PixelBuffer { get; }
+    public ReadOnlyMemory<byte> BgraPixels => PixelBuffer.Memory;
+    public int WidthPx { get; }
+    public int HeightPx { get; }
+    public int StrideBytes { get; }
+    public string? WindowTitle { get; }
+
+    public IDisposable? TryAcquirePixelLease() => PixelBuffer.TryAcquireLease();
+
+    public void Dispose() => PixelBuffer.Dispose();
+
     /// <summary>
     /// Lazily encodes the full captured frame to PNG bytes on demand.
     /// </summary>
@@ -39,7 +71,7 @@ public sealed record CapturedFrame(
         EncodeDownscaledPng(Image, maxLongSidePx);
 
     /// <summary>
-    /// Lazily slices the specified normalized region from <see cref="BgraPixels"/>
+    /// Lazily slices the specified normalized region from <see cref="PixelBuffer"/>
     /// and encodes only the cropped bitmap to PNG bytes.
     /// </summary>
     public byte[] EncodeCropPng(OcrNormalizedRect region)
@@ -49,7 +81,7 @@ public sealed record CapturedFrame(
     }
 
     /// <summary>
-    /// Lazily slices the specified normalized region from <see cref="BgraPixels"/>
+    /// Lazily slices the specified normalized region from <see cref="PixelBuffer"/>
     /// and encodes it to PNG bytes for vision models, downscaling only when exceeding <paramref name="maxLongSidePx"/>.
     /// </summary>
     public byte[] EncodeCropVisionPng(OcrNormalizedRect region, int maxLongSidePx = 1280)
@@ -63,7 +95,14 @@ public sealed record CapturedFrame(
     {
         ArgumentNullException.ThrowIfNull(region);
 
-        if (WidthPx <= 0 || HeightPx <= 0 || StrideBytes < (long)WidthPx * 4 || BgraPixels.Length < (long)StrideBytes * HeightPx)
+        using var lease = TryAcquirePixelLease();
+        if (lease is null)
+        {
+            throw new ObjectDisposedException(nameof(CapturedFrame), "Captured frame pixel buffer has been released.");
+        }
+
+        var srcSpan = PixelBuffer.Memory.Span;
+        if (WidthPx <= 0 || HeightPx <= 0 || StrideBytes < (long)WidthPx * 4 || srcSpan.Length < (long)StrideBytes * HeightPx)
         {
             throw new InvalidOperationException("Captured frame pixel buffer is invalid or unavailable.");
         }
@@ -78,26 +117,34 @@ public sealed record CapturedFrame(
         int cropW = Math.Max(1, rightPx - leftPx);
         int cropH = Math.Max(1, bottomPx - topPx);
         int cropStride = cropW * 4;
-        var cropBuffer = new byte[cropStride * cropH];
+        int cropByteLen = checked(cropStride * cropH);
+        var cropBuffer = ArrayPool<byte>.Shared.Rent(cropByteLen);
 
-        for (int row = 0; row < cropH; row++)
+        try
         {
-            int srcOffset = (topPx + row) * StrideBytes + leftPx * 4;
-            Buffer.BlockCopy(BgraPixels, srcOffset, cropBuffer, row * cropStride, cropStride);
-        }
+            for (int row = 0; row < cropH; row++)
+            {
+                int srcOffset = (topPx + row) * StrideBytes + leftPx * 4;
+                srcSpan.Slice(srcOffset, cropStride).CopyTo(cropBuffer.AsSpan(row * cropStride, cropStride));
+            }
 
-        double dpi = 96.0 * (Layout.Scale > 0 ? Layout.Scale : 1.0);
-        var cropBitmap = BitmapSource.Create(
-            cropW,
-            cropH,
-            dpi,
-            dpi,
-            PixelFormats.Bgr32,
-            palette: null,
-            cropBuffer,
-            cropStride);
-        cropBitmap.Freeze();
-        return cropBitmap;
+            double dpi = 96.0 * (Layout.Scale > 0 ? Layout.Scale : 1.0);
+            var cropBitmap = BitmapSource.Create(
+                cropW,
+                cropH,
+                dpi,
+                dpi,
+                PixelFormats.Bgr32,
+                palette: null,
+                cropBuffer,
+                cropStride);
+            cropBitmap.Freeze();
+            return cropBitmap;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(cropBuffer);
+        }
     }
 
     private static byte[] EncodeDownscaledPng(BitmapSource source, int maxLongSidePx)
@@ -127,7 +174,8 @@ public sealed record CapturedFrame(
 }
 
 /// <summary>
-/// Captures monitor or foreground-window pixel buffers in raw BGRA32 format without synchronous PNG encoding.
+/// Captures monitor or foreground-window pixel buffers directly into deterministic native BGRA32 memory
+/// using Win32 <c>CreateDIBSection</c> + <c>BitBlt</c> (with GDI+ fallback) and zero synchronous PNG encoding.
 /// </summary>
 public static class ScreenCaptureHelper
 {
@@ -195,6 +243,142 @@ public static class ScreenCaptureHelper
         int height = Math.Max(1, physicalBoundsPx.Height);
         var normalizedBounds = new Drawing.Rectangle(physicalBoundsPx.Left, physicalBoundsPx.Top, width, height);
 
+        int strideBytes = checked(width * 4);
+        int byteLength = checked(strideBytes * height);
+        var pixelBuffer = NativePixelBuffer.Allocate(byteLength);
+
+        try
+        {
+            if (!TryCaptureWithDibSection(normalizedBounds.Left, normalizedBounds.Top, width, height, byteLength, pixelBuffer))
+            {
+                CaptureWithGdiPlusFallback(normalizedBounds, width, height, strideBytes, pixelBuffer);
+            }
+
+            double dpi = 96.0 * (layout.Scale > 0 ? layout.Scale : 1.0);
+            // Bgr32 shares the exact 32-bit BGRA byte layout while treating alpha as opaque,
+            // preventing GDI BitBlt alpha=0 pixels from rendering black in WPF.
+            var wpfBitmap = BitmapSource.Create(
+                width,
+                height,
+                dpi,
+                dpi,
+                PixelFormats.Bgr32,
+                palette: null,
+                pixelBuffer.Pointer,
+                pixelBuffer.ByteLength,
+                strideBytes);
+            wpfBitmap.Freeze();
+
+            return new CapturedFrame(
+                layout,
+                normalizedBounds,
+                wpfBitmap,
+                pixelBuffer,
+                width,
+                height,
+                strideBytes,
+                windowTitle);
+        }
+        catch
+        {
+            pixelBuffer.Dispose();
+            throw;
+        }
+    }
+
+    private static unsafe bool TryCaptureWithDibSection(
+        int leftPx,
+        int topPx,
+        int width,
+        int height,
+        int byteLength,
+        NativePixelBuffer destination)
+    {
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr hBitmap = IntPtr.Zero;
+        IntPtr prevObj = IntPtr.Zero;
+
+        try
+        {
+            screenDc = NativeMethods.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            memDc = NativeMethods.CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var bmi = new NativeMethods.BITMAPINFO
+            {
+                bmiHeader = new NativeMethods.BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<NativeMethods.BITMAPINFOHEADER>(),
+                    biWidth = width,
+                    biHeight = -height, // Top-down DIB matching WPF/PP-OCR row order
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = NativeMethods.BI_RGB,
+                    biSizeImage = (uint)byteLength
+                }
+            };
+
+            hBitmap = NativeMethods.CreateDIBSection(
+                memDc,
+                ref bmi,
+                NativeMethods.DIB_RGB_COLORS,
+                out IntPtr dibBits,
+                IntPtr.Zero,
+                0);
+            if (hBitmap == IntPtr.Zero || dibBits == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            prevObj = NativeMethods.SelectObject(memDc, hBitmap);
+            if (!NativeMethods.BitBlt(memDc, 0, 0, width, height, screenDc, leftPx, topPx, NativeMethods.SRCCOPY))
+            {
+                return false;
+            }
+
+            Buffer.MemoryCopy((void*)dibBits, (void*)destination.Pointer, byteLength, byteLength);
+            return true;
+        }
+        finally
+        {
+            if (prevObj != IntPtr.Zero && memDc != IntPtr.Zero)
+            {
+                _ = NativeMethods.SelectObject(memDc, prevObj);
+            }
+
+            if (hBitmap != IntPtr.Zero)
+            {
+                _ = NativeMethods.DeleteObject(hBitmap);
+            }
+
+            if (memDc != IntPtr.Zero)
+            {
+                _ = NativeMethods.DeleteDC(memDc);
+            }
+
+            if (screenDc != IntPtr.Zero)
+            {
+                _ = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+    }
+
+    private static unsafe void CaptureWithGdiPlusFallback(
+        Drawing.Rectangle normalizedBounds,
+        int width,
+        int height,
+        int strideBytes,
+        NativePixelBuffer destination)
+    {
         using var bitmap = new Drawing.Bitmap(width, height, DrawingImaging.PixelFormat.Format32bppArgb);
         using (var graphics = Drawing.Graphics.FromImage(bitmap))
         {
@@ -207,8 +391,6 @@ public static class ScreenCaptureHelper
                 Drawing.CopyPixelOperation.SourceCopy);
         }
 
-        int strideBytes = width * 4;
-        var bgraPixels = new byte[strideBytes * height];
         var lockRect = new Drawing.Rectangle(0, 0, width, height);
         var bitmapData = bitmap.LockBits(
             lockRect,
@@ -217,17 +399,19 @@ public static class ScreenCaptureHelper
 
         try
         {
+            byte* dstBase = (byte*)destination.Pointer;
+            byte* srcBase = (byte*)bitmapData.Scan0;
             int srcStride = bitmapData.Stride;
+
             if (srcStride == strideBytes)
             {
-                Marshal.Copy(bitmapData.Scan0, bgraPixels, 0, bgraPixels.Length);
+                Buffer.MemoryCopy(srcBase, dstBase, destination.ByteLength, destination.ByteLength);
             }
             else
             {
                 for (int y = 0; y < height; y++)
                 {
-                    IntPtr srcRow = IntPtr.Add(bitmapData.Scan0, y * srcStride);
-                    Marshal.Copy(srcRow, bgraPixels, y * strideBytes, strideBytes);
+                    Buffer.MemoryCopy(srcBase + y * srcStride, dstBase + y * strideBytes, strideBytes, strideBytes);
                 }
             }
         }
@@ -235,30 +419,6 @@ public static class ScreenCaptureHelper
         {
             bitmap.UnlockBits(bitmapData);
         }
-
-        double dpi = 96.0 * (layout.Scale > 0 ? layout.Scale : 1.0);
-        // Bgr32 shares the exact 32-bit BGRA byte layout while treating alpha as opaque,
-        // preventing GDI CopyFromScreen alpha=0 pixels from rendering black in WPF.
-        var wpfBitmap = BitmapSource.Create(
-            width,
-            height,
-            dpi,
-            dpi,
-            PixelFormats.Bgr32,
-            palette: null,
-            bgraPixels,
-            strideBytes);
-        wpfBitmap.Freeze();
-
-        return new CapturedFrame(
-            layout,
-            normalizedBounds,
-            wpfBitmap,
-            bgraPixels,
-            width,
-            height,
-            strideBytes,
-            windowTitle);
     }
 
     private static MonitorLayoutHelper.ResolvedMonitorLayout BuildMonitorLayout(WinForms.Screen screen)
