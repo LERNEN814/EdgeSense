@@ -17,6 +17,7 @@
     <Compile Include="..\..\src\EdgeSense.AiWorker\MdxVocalSeparator.Stft.cs" Link="Imported\MdxVocalSeparator.Stft.cs" />
     <Compile Include="..\..\src\EdgeSense.AiWorker\BertWordPieceTokenizer.cs" Link="Imported\BertWordPieceTokenizer.cs" />
     <Compile Include="..\..\src\EdgeSense.AiWorker\PpOcrEngine.Batching.cs" Link="Imported\PpOcrEngine.Batching.cs" />
+    <Compile Include="..\..\src\EdgeSense.Shell\Windows\DrawerSettingsGuard.cs" Link="Imported\DrawerSettingsGuard.cs" />
   </ItemGroup>
 
   <ItemGroup>

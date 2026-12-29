@@ -34,7 +34,7 @@ public partial class App : Application
     private static readonly TimeSpan HeavyWindowIdleRecycleDelay = TimeSpan.FromSeconds(60);
 
     private System.Threading.Timer? _smokeWatchdog;
-    private Mutex? _singleInstanceMutex;
+    private SingleInstanceGuard? _singleInstanceGuard;
     private WinForms.NotifyIcon? _trayIcon;
     private WinForms.ContextMenuStrip? _trayMenu;
     private Drawing.Icon? _trayIconHandle;
@@ -126,15 +126,12 @@ public partial class App : Application
 
         if (!options.IsSmokeTest)
         {
-            var mutex = new Mutex(initiallyOwned: true, _paths.GetSingleInstanceMutexName(), out bool createdNew);
-            if (!createdNew)
+            _singleInstanceGuard = SingleInstanceGuard.TryAcquire(_paths.GetSingleInstanceMutexName());
+            if (_singleInstanceGuard is null)
             {
-                mutex.Dispose();
                 Environment.Exit(0);
                 return;
             }
-
-            _singleInstanceMutex = mutex;
         }
 
         _paths.EnsureCreated();
@@ -993,19 +990,8 @@ public partial class App : Application
         _trayIconHandle?.Dispose();
         _trayIconHandle = null;
 
-        if (_singleInstanceMutex is not null)
-        {
-            try
-            {
-                _singleInstanceMutex.ReleaseMutex();
-            }
-            catch
-            {
-            }
-
-            _singleInstanceMutex.Dispose();
-            _singleInstanceMutex = null;
-        }
+        _singleInstanceGuard?.Dispose();
+        _singleInstanceGuard = null;
     }
 
     private void ScheduleBackgroundCacheMaintenance()

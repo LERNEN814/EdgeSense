@@ -37,6 +37,7 @@ public sealed class CacheMaintenanceService
 
         // 1. Deduplicate OpenVINO compiled blobs, keeping only the most recently written blob.
         string? protectedNewestBlob = null;
+        var failedLockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(_paths.OpenVinoCacheDir))
         {
             var blobs = EnumerateFilesSafe(_paths.OpenVinoCacheDir, "*.blob", SearchOption.TopDirectoryOnly)
@@ -48,7 +49,10 @@ public sealed class CacheMaintenanceService
                 protectedNewestBlob = blobs[0].FullName;
                 for (int i = 1; i < blobs.Count; i++)
                 {
-                    TryDeleteFile(blobs[i], ref deletedFiles, ref freedBytes, ref skippedLocked);
+                    if (!TryDeleteFile(blobs[i], ref deletedFiles, ref freedBytes, ref skippedLocked))
+                    {
+                        failedLockedPaths.Add(blobs[i].FullName);
+                    }
                 }
             }
         }
@@ -64,7 +68,8 @@ public sealed class CacheMaintenanceService
         if (totalBytes > quota)
         {
             var candidates = allFiles
-                .Where(f => !IsMaintenanceProtectedFile(f.FullName, protectedNewestBlob))
+                .Where(f => !failedLockedPaths.Contains(f.FullName) &&
+                            !IsMaintenanceProtectedFile(f.FullName, protectedNewestBlob))
                 .OrderBy(static f => f.LastWriteTimeUtc)
                 .ToList();
 
@@ -99,16 +104,18 @@ public sealed class CacheMaintenanceService
         long freedBytes = 0;
         int skippedLocked = 0;
 
+        var openVinoPrefix = _paths.OpenVinoCacheDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
         var allFiles = EnumerateFilesSafe(_paths.CacheDir, "*", SearchOption.AllDirectories);
         foreach (var file in allFiles)
         {
-            if (IsActiveDownloadFile(file.FullName))
+            if (IsProtectedMarkerOrDownloadFile(file.FullName))
             {
                 continue;
             }
 
             if (!includeOpenVinoBlobs &&
-                file.FullName.StartsWith(_paths.OpenVinoCacheDir, StringComparison.OrdinalIgnoreCase) &&
+                file.FullName.StartsWith(openVinoPrefix, StringComparison.OrdinalIgnoreCase) &&
                 file.Extension.Equals(".blob", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -139,23 +146,18 @@ public sealed class CacheMaintenanceService
         return (files.Count, totalBytes);
     }
 
-    private static bool IsActiveDownloadFile(string fullPath)
+    private static bool IsProtectedMarkerOrDownloadFile(string fullPath)
     {
         var name = Path.GetFileName(fullPath);
         return name.EndsWith(".part", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".download", StringComparison.OrdinalIgnoreCase);
+               name.EndsWith(".download", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".verified.sha256", StringComparison.OrdinalIgnoreCase) ||
+               name.StartsWith(".runtime-verified.", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsMaintenanceProtectedFile(string fullPath, string? protectedNewestBlob)
     {
-        if (IsActiveDownloadFile(fullPath))
-        {
-            return true;
-        }
-
-        var name = Path.GetFileName(fullPath);
-        if (name.EndsWith(".verified.sha256", StringComparison.OrdinalIgnoreCase) ||
-            name.StartsWith(".runtime-verified.", StringComparison.OrdinalIgnoreCase))
+        if (IsProtectedMarkerOrDownloadFile(fullPath))
         {
             return true;
         }

@@ -120,10 +120,8 @@ public partial class DrawerWindow : Window
     private readonly AsyncThumbnailCache _thumbnailCache = new(capacity: 64);
 
     private MonitorLayoutHelper.ResolvedMonitorLayout? _activeLayout;
-    private DockRect _targetRectDip;
+    private PhysicalDrawerAnchor _drawerAnchor;
     private IntPtr _cachedHwnd;
-    private int _targetBaseLeftPx;
-    private int _targetBaseTopPx;
     private double _currentSlideOffsetDip;
     private bool _isClosingHide;
     private bool _allowClose;
@@ -137,7 +135,7 @@ public partial class DrawerWindow : Window
     private bool _isDraggingOut;
 
     private bool _isPopulatingSettings;
-    private bool _hasUnsavedSettingsEdits;
+    private readonly DrawerSettingsGuard _settingsGuard = new();
     private bool _cloudApiKeyDirty;
     private bool _imageHostApiKeyDirty;
     private bool _bgmApiKeyDirty;
@@ -277,6 +275,11 @@ public partial class DrawerWindow : Window
 
     public DrawerTab ActiveTab => _activeTab;
 
+    private bool HasAnyDirtySecret =>
+        _cloudApiKeyDirty ||
+        _imageHostApiKeyDirty ||
+        _bgmApiKeyDirty;
+
     public bool IsBusyForIdleRecycle =>
         IsVisible ||
         _isAiStreaming ||
@@ -284,16 +287,38 @@ public partial class DrawerWindow : Window
         _localLlmDownloadCts is not null ||
         _bgmModelDownloadCts is not null ||
         _embeddingModelDownloadCts is not null ||
-        _hasUnsavedSettingsEdits ||
-        _cloudApiKeyDirty ||
-        _imageHostApiKeyDirty ||
-        _bgmApiKeyDirty;
+        _settingsGuard.IsDirty(HasAnyDirtySecret);
 
     public void ClearCachesForHide()
     {
         CancelAndDisposeCts(ref _vaultThumbCts);
         CancelAndDisposeCts(ref _clipboardThumbCts);
         _thumbnailCache.Clear();
+        foreach (var item in _vaultItems)
+        {
+            item.Thumbnail = null;
+            item.ThumbnailLoadRequested = false;
+        }
+
+        foreach (var item in _clipboardItems)
+        {
+            item.Thumbnail = null;
+            item.ThumbnailLoadRequested = false;
+        }
+    }
+
+    private MonitorLayoutHelper.ResolvedMonitorLayout ApplyResolvedLayout(MonitorLayoutHelper.ResolvedMonitorLayout layout)
+    {
+        _activeLayout = layout;
+        var wa = layout.Screen.WorkingArea;
+        _drawerAnchor = EdgeDockGeometry.ComputeDrawerPhysicalAnchor(
+            wa.Left,
+            wa.Top,
+            layout.WorkAreaDip,
+            layout.Scale,
+            DrawerWidthDip,
+            DrawerMarginDip);
+        return layout;
     }
 
     public void OpenTab(DrawerTab tab)
@@ -301,13 +326,7 @@ public partial class DrawerWindow : Window
         _isClosingHide = false;
         SelectTab(tab);
 
-        var layout = MonitorLayoutHelper.ResolveMonitor(_config.TargetMonitorDevice);
-        _activeLayout = layout;
-        _targetRectDip = EdgeDockGeometry.ComputeDrawerRect(
-            layout.WorkAreaDip,
-            DrawerWidthDip,
-            DrawerMarginDip);
-        (_targetBaseLeftPx, _targetBaseTopPx) = MonitorLayoutHelper.ComputePhysicalTopLeft(layout, _targetRectDip);
+        var layout = ApplyResolvedLayout(MonitorLayoutHelper.ResolveMonitor(_config.TargetMonitorDevice));
 
         if (!IsVisible)
         {
@@ -316,7 +335,7 @@ public partial class DrawerWindow : Window
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 layout,
-                _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
+                _drawerAnchor.RectDip with { Left = _drawerAnchor.RectDip.Left + _currentSlideOffsetDip });
             Show();
         }
         else
@@ -324,7 +343,7 @@ public partial class DrawerWindow : Window
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 layout,
-                _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
+                _drawerAnchor.RectDip with { Left = _drawerAnchor.RectDip.Left + _currentSlideOffsetDip });
         }
 
         if (_cachedHwnd == IntPtr.Zero)
@@ -334,7 +353,6 @@ public partial class DrawerWindow : Window
 
         Activate();
 
-        double scale = layout.Scale;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -346,14 +364,14 @@ public partial class DrawerWindow : Window
                 {
                     if (_cachedHwnd != IntPtr.Zero)
                     {
-                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _drawerAnchor.SlideLeftPx(x), _drawerAnchor.BaseTopPx);
                     }
                     else if (_activeLayout is not null)
                     {
                         MonitorLayoutHelper.PlaceWindowPhysical(
                             this,
                             _activeLayout,
-                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                            _drawerAnchor.RectDip with { Left = _drawerAnchor.RectDip.Left + x });
                     }
 
                     double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
@@ -388,7 +406,6 @@ public partial class DrawerWindow : Window
         CancelAiAssistantWork();
         SyncAiAssistantToSession();
 
-        double scale = _activeLayout?.Scale ?? 1.0;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -400,14 +417,14 @@ public partial class DrawerWindow : Window
                 {
                     if (_cachedHwnd != IntPtr.Zero)
                     {
-                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _drawerAnchor.SlideLeftPx(x), _drawerAnchor.BaseTopPx);
                     }
                     else if (_activeLayout is not null)
                     {
                         MonitorLayoutHelper.PlaceWindowPhysical(
                             this,
                             _activeLayout,
-                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                            _drawerAnchor.RectDip with { Left = _drawerAnchor.RectDip.Left + x });
                     }
 
                     double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
@@ -501,7 +518,15 @@ public partial class DrawerWindow : Window
             case DrawerTab.AiAssistant:
                 break;
             case DrawerTab.Settings:
-                PopulateSettingsUi();
+                if (_settingsGuard.ShouldRepopulateOnTabOpen(HasAnyDirtySecret))
+                {
+                    PopulateSettingsUi();
+                }
+                else
+                {
+                    RefreshCacheSizeReadout();
+                    _ = UpdateEmbeddingIndexStatusUiAsync();
+                }
                 break;
         }
     }
@@ -532,7 +557,7 @@ public partial class DrawerWindow : Window
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 _activeLayout,
-                _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
+                _drawerAnchor.RectDip with { Left = _drawerAnchor.RectDip.Left + _currentSlideOffsetDip });
         }
     }
 
@@ -760,7 +785,7 @@ public partial class DrawerWindow : Window
         _vaultItems.Clear();
         foreach (var (item, matchKind) in entries)
         {
-            _vaultItems.Add(BuildVaultCard(item, matchKind, thumbCts.Token));
+            _vaultItems.Add(BuildVaultCard(item, matchKind));
         }
 
         VaultCountText.Text = $"{_vaultItems.Count} 项";
@@ -775,18 +800,14 @@ public partial class DrawerWindow : Window
 
     private VaultCardViewModel BuildVaultCard(
         VaultItem item,
-        VaultSearchMatchKind matchKind = VaultSearchMatchKind.Keyword,
-        CancellationToken thumbCt = default)
+        VaultSearchMatchKind matchKind = VaultSearchMatchKind.Keyword)
     {
         BitmapImage? thumbnail = null;
-        string? pendingThumbPath = null;
+        string? thumbnailPath = null;
         if (item.Kind == VaultItemKind.Image && !item.IsMissing && !string.IsNullOrWhiteSpace(item.StoredRelativePath))
         {
-            var fullPath = _paths.ResolveDataRelativePath(item.StoredRelativePath);
-            if (!_thumbnailCache.TryGet(fullPath, out thumbnail))
-            {
-                pendingThumbPath = fullPath;
-            }
+            thumbnailPath = _paths.ResolveDataRelativePath(item.StoredRelativePath);
+            _thumbnailCache.TryGet(thumbnailPath, out thumbnail);
         }
 
         string glyph = item.Kind switch
@@ -837,6 +858,7 @@ public partial class DrawerWindow : Window
             hasTags: !string.IsNullOrWhiteSpace(item.Tags),
             kindGlyph: glyph,
             thumbnail: thumbnail,
+            thumbnailPath: thumbnailPath,
             isMissing: item.IsMissing,
             canInteract: !item.IsMissing,
             canLockCopy: item.Kind == VaultItemKind.FileRef && !item.IsLockedCopy && !item.IsMissing,
@@ -844,12 +866,46 @@ public partial class DrawerWindow : Window
             isSemanticMatch: isSemanticMatch,
             semanticMatchLabel: semanticMatchLabel);
 
-        if (pendingThumbPath is not null)
+        return card;
+    }
+
+    private void OnVaultCardVisualAttached(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: VaultCardViewModel card })
         {
-            _ = LoadVaultThumbnailAsync(card, pendingThumbPath, thumbCt);
+            EnsureVaultThumbnailLoaded(card);
+        }
+    }
+
+    private void OnVaultCardVisualDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is VaultCardViewModel card)
+        {
+            EnsureVaultThumbnailLoaded(card);
+        }
+    }
+
+    private void EnsureVaultThumbnailLoaded(VaultCardViewModel card)
+    {
+        if (card.Thumbnail is not null || card.ThumbnailLoadRequested || string.IsNullOrEmpty(card.ThumbnailPath))
+        {
+            return;
         }
 
-        return card;
+        if (_thumbnailCache.TryGet(card.ThumbnailPath, out var cached) && cached is not null)
+        {
+            card.Thumbnail = cached;
+            return;
+        }
+
+        var cts = _vaultThumbCts;
+        if (cts is null || cts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        card.ThumbnailLoadRequested = true;
+        _ = LoadVaultThumbnailAsync(card, card.ThumbnailPath, cts.Token);
     }
 
     private async Task LoadVaultThumbnailAsync(VaultCardViewModel card, string fullPath, CancellationToken ct)
@@ -861,9 +917,14 @@ public partial class DrawerWindow : Window
             {
                 card.Thumbnail = bmp;
             }
+            else
+            {
+                card.ThumbnailLoadRequested = false;
+            }
         }
         catch (OperationCanceledException)
         {
+            card.ThumbnailLoadRequested = false;
         }
     }
 
@@ -1251,7 +1312,7 @@ public partial class DrawerWindow : Window
                     expandedStillPresent = true;
                 }
 
-                _clipboardItems.Add(BuildClipboardCard(entry, expanded, thumbCts.Token));
+                _clipboardItems.Add(BuildClipboardCard(entry, expanded));
             }
 
             if (_expandedClipboardId is not null && !expandedStillPresent)
@@ -1271,17 +1332,14 @@ public partial class DrawerWindow : Window
         }
     }
 
-    private ClipboardCardViewModel BuildClipboardCard(ClipboardEntry entry, bool expanded, CancellationToken thumbCt = default)
+    private ClipboardCardViewModel BuildClipboardCard(ClipboardEntry entry, bool expanded)
     {
         BitmapImage? thumb = null;
-        string? pendingThumbPath = null;
+        string? thumbnailPath = null;
         if (entry.Kind == ClipboardKind.Image && !string.IsNullOrWhiteSpace(entry.ImageRelativePath))
         {
-            var fullPath = _paths.ResolveDataRelativePath(entry.ImageRelativePath);
-            if (!_thumbnailCache.TryGet(fullPath, out thumb))
-            {
-                pendingThumbPath = fullPath;
-            }
+            thumbnailPath = _paths.ResolveDataRelativePath(entry.ImageRelativePath);
+            _thumbnailCache.TryGet(thumbnailPath, out thumb);
         }
 
         string fileSummary = entry.Kind == ClipboardKind.FileList
@@ -1289,19 +1347,52 @@ public partial class DrawerWindow : Window
               (entry.FilePaths.Count > 4 ? $"{Environment.NewLine}... 共 {entry.FilePaths.Count} 个文件" : string.Empty)
             : string.Empty;
 
-        var card = new ClipboardCardViewModel(
+        return new ClipboardCardViewModel(
             entry,
             thumb,
+            thumbnailPath,
             FormatBytes(entry.ImageSizeBytes),
             fileSummary,
             expanded);
+    }
 
-        if (pendingThumbPath is not null)
+    private void OnClipboardCardVisualAttached(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ClipboardCardViewModel card })
         {
-            _ = LoadClipboardThumbnailAsync(card, pendingThumbPath, thumbCt);
+            EnsureClipboardThumbnailLoaded(card);
+        }
+    }
+
+    private void OnClipboardCardVisualDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is ClipboardCardViewModel card)
+        {
+            EnsureClipboardThumbnailLoaded(card);
+        }
+    }
+
+    private void EnsureClipboardThumbnailLoaded(ClipboardCardViewModel card)
+    {
+        if (card.Thumbnail is not null || card.ThumbnailLoadRequested || string.IsNullOrEmpty(card.ThumbnailPath))
+        {
+            return;
         }
 
-        return card;
+        if (_thumbnailCache.TryGet(card.ThumbnailPath, out var cached) && cached is not null)
+        {
+            card.Thumbnail = cached;
+            return;
+        }
+
+        var cts = _clipboardThumbCts;
+        if (cts is null || cts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        card.ThumbnailLoadRequested = true;
+        _ = LoadClipboardThumbnailAsync(card, card.ThumbnailPath, cts.Token);
     }
 
     private async Task LoadClipboardThumbnailAsync(ClipboardCardViewModel card, string fullPath, CancellationToken ct)
@@ -1313,9 +1404,14 @@ public partial class DrawerWindow : Window
             {
                 card.Thumbnail = bmp;
             }
+            else
+            {
+                card.ThumbnailLoadRequested = false;
+            }
         }
         catch (OperationCanceledException)
         {
+            card.ThumbnailLoadRequested = false;
         }
     }
 
@@ -1621,7 +1717,7 @@ public partial class DrawerWindow : Window
             _ = UpdateEmbeddingIndexStatusUiAsync();
             DataRootPathBox.Text = _paths.RootDir;
             RefreshCacheSizeReadout();
-            _hasUnsavedSettingsEdits = false;
+            _settingsGuard.MarkPopulated();
         }
         finally
         {
@@ -1631,10 +1727,48 @@ public partial class DrawerWindow : Window
 
     private void OnAnySettingsInputChanged(object sender, RoutedEventArgs e)
     {
-        if (!_isPopulatingSettings && SettingsPanel.Visibility == Visibility.Visible)
+        var sourceKind = ClassifySettingsEventSource(e);
+        _settingsGuard.RecordInputChange(sourceKind, _isPopulatingSettings, SettingsPanel.Visibility == Visibility.Visible);
+    }
+
+    private static SettingsInputSourceKind ClassifySettingsEventSource(RoutedEventArgs e)
+    {
+        if (e.RoutedEvent == RangeBase.ValueChangedEvent)
         {
-            _hasUnsavedSettingsEdits = true;
+            return e.OriginalSource switch
+            {
+                Slider => SettingsInputSourceKind.Slider,
+                ScrollBar => SettingsInputSourceKind.ScrollBar,
+                ProgressBar => SettingsInputSourceKind.ProgressBar,
+                _ => SettingsInputSourceKind.Other
+            };
         }
+
+        if (e.RoutedEvent == ToggleButton.CheckedEvent || e.RoutedEvent == ToggleButton.UncheckedEvent)
+        {
+            return e.OriginalSource switch
+            {
+                CheckBox or RadioButton => SettingsInputSourceKind.CheckOrRadio,
+                ToggleButton => SettingsInputSourceKind.ComboBoxDropdownToggle,
+                _ => SettingsInputSourceKind.Other
+            };
+        }
+
+        if (e.RoutedEvent == TextBoxBase.TextChangedEvent)
+        {
+            return e.OriginalSource is TextBoxBase textBox
+                ? (textBox.IsReadOnly ? SettingsInputSourceKind.ReadOnlyTextBox : SettingsInputSourceKind.EditableTextBox)
+                : SettingsInputSourceKind.Other;
+        }
+
+        if (e.RoutedEvent == Selector.SelectionChangedEvent)
+        {
+            return e.OriginalSource is ComboBox
+                ? SettingsInputSourceKind.ComboBoxSelection
+                : SettingsInputSourceKind.Other;
+        }
+
+        return SettingsInputSourceKind.Other;
     }
 
     private void PopulateMonitorSelector()
@@ -2179,10 +2313,8 @@ public partial class DrawerWindow : Window
             // Re-sync secret masks and layout in case target monitor changed,
             // while preserving hotkey validation/conflict feedback and invalid input text.
             PopulateSettingsUi(preserveHotkeyInputs: !hotkeysOk, preserveHotkeyStatus: true);
-            var newLayout = MonitorLayoutHelper.ResolveMonitor(_config.TargetMonitorDevice);
-            _activeLayout = newLayout;
-            _targetRectDip = EdgeDockGeometry.ComputeDrawerRect(newLayout.WorkAreaDip, DrawerWidthDip, DrawerMarginDip);
-            MonitorLayoutHelper.PlaceWindowPhysical(this, newLayout, _targetRectDip);
+            var newLayout = ApplyResolvedLayout(MonitorLayoutHelper.ResolveMonitor(_config.TargetMonitorDevice));
+            MonitorLayoutHelper.PlaceWindowPhysical(this, newLayout, _drawerAnchor.RectDip);
 
             if (hotkeysOk)
             {
@@ -2276,6 +2408,7 @@ public partial class DrawerWindow : Window
             bool hasTags,
             string kindGlyph,
             BitmapImage? thumbnail,
+            string? thumbnailPath,
             bool isMissing,
             bool canInteract,
             bool canLockCopy,
@@ -2292,6 +2425,7 @@ public partial class DrawerWindow : Window
             HasTags = hasTags;
             KindGlyph = kindGlyph;
             _thumbnail = thumbnail;
+            ThumbnailPath = thumbnailPath;
             IsMissing = isMissing;
             CanInteract = canInteract;
             CanLockCopy = canLockCopy;
@@ -2310,6 +2444,8 @@ public partial class DrawerWindow : Window
         public string TagsDisplay { get; }
         public bool HasTags { get; }
         public string KindGlyph { get; }
+        public string? ThumbnailPath { get; }
+        internal bool ThumbnailLoadRequested { get; set; }
         public bool IsMissing { get; }
         public bool CanInteract { get; }
         public bool CanLockCopy { get; }
@@ -2345,12 +2481,14 @@ public partial class DrawerWindow : Window
         public ClipboardCardViewModel(
             ClipboardEntry entry,
             BitmapImage? thumbnail,
+            string? thumbnailPath,
             string imageSizeText,
             string fileListSummary,
             bool isExpanded)
         {
             Entry = entry;
             _thumbnail = thumbnail;
+            ThumbnailPath = thumbnailPath;
             ImageInfoText = $"图片 · {imageSizeText}";
             FileListSummary = fileListSummary;
             _isExpanded = isExpanded;
@@ -2360,6 +2498,8 @@ public partial class DrawerWindow : Window
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public ClipboardEntry Entry { get; }
+        public string? ThumbnailPath { get; }
+        internal bool ThumbnailLoadRequested { get; set; }
 
         public BitmapImage? Thumbnail
         {

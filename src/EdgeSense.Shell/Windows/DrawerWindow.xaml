@@ -256,6 +256,8 @@
                                                 Padding="10"
                                                 Margin="0,0,0,8"
                                                 Cursor="Hand"
+                                                Loaded="OnVaultCardVisualAttached"
+                                                DataContextChanged="OnVaultCardVisualDataContextChanged"
                                                 PreviewMouseLeftButtonDown="OnVaultCardPreviewMouseLeftButtonDown"
                                                 PreviewMouseMove="OnVaultCardPreviewMouseMove"
                                                 PreviewMouseLeftButtonUp="OnVaultCardPreviewMouseLeftButtonUp">
@@ -497,6 +499,8 @@
                                                 Padding="10"
                                                 Margin="0,0,0,8"
                                                 Cursor="Hand"
+                                                Loaded="OnClipboardCardVisualAttached"
+                                                DataContextChanged="OnClipboardCardVisualDataContextChanged"
                                                 MouseLeftButtonUp="OnClipboardCardClick">
                                             <StackPanel>
                                                 <!-- Card Header -->

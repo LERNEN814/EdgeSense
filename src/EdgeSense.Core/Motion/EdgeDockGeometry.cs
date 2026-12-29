@@ -2,6 +2,11 @@ namespace EdgeSense.Core.Motion;
 
 public readonly record struct DockRect(double Left, double Top, double Width, double Height);
 
+public readonly record struct PhysicalDrawerAnchor(DockRect RectDip, int BaseLeftPx, int BaseTopPx, double Scale)
+{
+    public int SlideLeftPx(double offsetDip) => BaseLeftPx + (int)Math.Round(offsetDip * Scale);
+}
+
 public sealed record MonitorInfo(string DeviceName, DockRect WorkArea, bool IsPrimary);
 
 /// <summary>
@@ -54,6 +59,21 @@ public static class EdgeDockGeometry
         double top = workArea.Top + safeMargin;
 
         return new DockRect(left, top, effectiveWidth, height);
+    }
+
+    public static PhysicalDrawerAnchor ComputeDrawerPhysicalAnchor(
+        int workAreaLeftPx,
+        int workAreaTopPx,
+        DockRect workAreaDip,
+        double scale,
+        double drawerWidth = 380,
+        double margin = 12)
+    {
+        double safeScale = double.IsFinite(scale) && scale > 0 ? scale : 1.0;
+        var rectDip = ComputeDrawerRect(workAreaDip, drawerWidth, margin);
+        int baseLeftPx = workAreaLeftPx + (int)Math.Round((rectDip.Left - workAreaDip.Left) * safeScale);
+        int baseTopPx = workAreaTopPx + (int)Math.Round((rectDip.Top - workAreaDip.Top) * safeScale);
+        return new PhysicalDrawerAnchor(rectDip, baseLeftPx, baseTopPx, safeScale);
     }
 
     public static MonitorInfo ResolveTargetWorkArea(
