@@ -7,6 +7,7 @@ using System.Windows.Threading;
 using EdgeSense.Core.Config;
 using EdgeSense.Core.Motion;
 using EdgeSense.Shell.Interop;
+using EdgeSense.Shell.Motion;
 using Microsoft.Win32;
 
 namespace EdgeSense.Shell.Windows;
@@ -16,9 +17,12 @@ public partial class EdgeHandleWindow : Window
     private const double HandleWidthDip = 10.0;
     private const double HandleHeightDip = 84.0;
     private const double DragThresholdPx = 4.0;
+    private const string CapsuleWidthKey = "EdgeHandle.Width";
+    private const string CapsuleOpacityKey = "EdgeHandle.Opacity";
 
     private readonly EdgeSenseConfig _config;
     private readonly ConfigStore _configStore;
+    private readonly SpringAnimator? _animator;
     private readonly DispatcherTimer _hoverTimer;
     private readonly DispatcherTimer _fullscreenTimer;
 
@@ -31,13 +35,18 @@ public partial class EdgeHandleWindow : Window
     private int _dragStartWindowTopPx;
     private bool _isFullscreenSuppressed;
 
-    public EdgeHandleWindow(EdgeSenseConfig config, ConfigStore configStore, bool enableFullscreenMonitor = true)
+    public EdgeHandleWindow(
+        EdgeSenseConfig config,
+        ConfigStore configStore,
+        bool enableFullscreenMonitor = true,
+        SpringAnimator? animator = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(configStore);
 
         _config = config;
         _configStore = configStore;
+        _animator = animator;
         _layout = MonitorLayoutHelper.ResolveMonitor(_config.TargetMonitorDevice);
 
         InitializeComponent();
@@ -128,6 +137,7 @@ public partial class EdgeHandleWindow : Window
         _isPointerInside = true;
         _hoverEnteredTimestamp = Stopwatch.GetTimestamp();
         CapsuleBorder.Background = (Brush)FindResource("GlassHoverBrush");
+        AnimateCapsuleState(targetWidth: _isFullscreenSuppressed ? 6.0 : 9.0, targetOpacity: 1.0);
 
         int dwellMs = Math.Clamp(_config.HoverDwellMs, 0, 500);
         _hoverTimer.Stop();
@@ -142,6 +152,9 @@ public partial class EdgeHandleWindow : Window
         if (!_isDragging)
         {
             CapsuleBorder.Background = (Brush)FindResource("HandleFillBrush");
+            AnimateCapsuleState(
+                targetWidth: _isFullscreenSuppressed ? 3.0 : 7.0,
+                targetOpacity: _isFullscreenSuppressed ? 0.25 : 1.0);
         }
     }
 
@@ -304,6 +317,7 @@ public partial class EdgeHandleWindow : Window
         }
 
         CapsuleBorder.Background = (Brush)FindResource("HandleDropGlowBrush");
+        AnimateCapsuleState(targetWidth: 9.0, targetOpacity: 1.0);
         if (EdgeDockGeometry.ShouldOpenFromHover(
                 cursorInsideHandleBounds: true,
                 hoverElapsedMs: 0,
@@ -323,12 +337,14 @@ public partial class EdgeHandleWindow : Window
     private void OnHandleDragLeave(object sender, DragEventArgs e)
     {
         CapsuleBorder.Background = (Brush)FindResource("HandleFillBrush");
+        AnimateCapsuleState(targetWidth: _isFullscreenSuppressed ? 3.0 : 7.0, targetOpacity: _isFullscreenSuppressed ? 0.25 : 1.0);
         DragDropLeft?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnHandleDrop(object sender, DragEventArgs e)
     {
         CapsuleBorder.Background = (Brush)FindResource("HandleFillBrush");
+        AnimateCapsuleState(targetWidth: _isFullscreenSuppressed ? 3.0 : 7.0, targetOpacity: _isFullscreenSuppressed ? 0.25 : 1.0);
         if (OleDragDropHelper.CanAcceptDrop(e.Data))
         {
             e.Effects = DragDropEffects.Copy;
@@ -371,16 +387,38 @@ public partial class EdgeHandleWindow : Window
     {
         if (suppressed)
         {
-            CapsuleBorder.Width = 3;
-            CapsuleBorder.Opacity = 0.25;
             InnerPill.Visibility = Visibility.Collapsed;
+            AnimateCapsuleState(targetWidth: 3.0, targetOpacity: 0.25);
         }
         else
         {
-            CapsuleBorder.Width = 7;
-            CapsuleBorder.Opacity = 1.0;
             InnerPill.Visibility = Visibility.Visible;
+            AnimateCapsuleState(targetWidth: _isPointerInside ? 9.0 : 7.0, targetOpacity: 1.0);
         }
+    }
+
+    private void AnimateCapsuleState(double targetWidth, double targetOpacity)
+    {
+        if (_animator is null)
+        {
+            CapsuleBorder.Width = targetWidth;
+            CapsuleBorder.Opacity = targetOpacity;
+            return;
+        }
+
+        double currentWidth = double.IsNaN(CapsuleBorder.Width) ? 7.0 : CapsuleBorder.Width;
+        _animator.AnimateTo(
+            CapsuleWidthKey,
+            currentWidth,
+            targetWidth,
+            w => CapsuleBorder.Width = Math.Clamp(w, 2.0, HandleWidthDip),
+            SpringPresets.MicroFeedback);
+        _animator.AnimateTo(
+            CapsuleOpacityKey,
+            CapsuleBorder.Opacity,
+            targetOpacity,
+            o => CapsuleBorder.Opacity = Math.Clamp(o, 0.1, 1.0),
+            SpringPresets.NormalizedOpacity);
     }
 
     private bool IsCursorInsideHandle()
@@ -416,5 +454,7 @@ public partial class EdgeHandleWindow : Window
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _hoverTimer.Stop();
         _fullscreenTimer.Stop();
+        _animator?.Cancel(CapsuleWidthKey);
+        _animator?.Cancel(CapsuleOpacityKey);
     }
 }

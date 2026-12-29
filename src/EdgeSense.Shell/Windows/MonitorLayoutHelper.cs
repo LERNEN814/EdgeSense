@@ -81,6 +81,40 @@ public static class MonitorLayoutHelper
         }
     }
 
+    public static (int LeftPx, int TopPx) ComputePhysicalTopLeft(
+        ResolvedMonitorLayout layout,
+        DockRect targetDipRect)
+    {
+        double scale = layout.Scale;
+        var wa = layout.Screen.WorkingArea;
+        int pxLeft = wa.Left + (int)Math.Round((targetDipRect.Left - layout.WorkAreaDip.Left) * scale);
+        int pxTop = wa.Top + (int)Math.Round((targetDipRect.Top - layout.WorkAreaDip.Top) * scale);
+        return (pxLeft, pxTop);
+    }
+
+    /// <summary>
+    /// Fast per-frame window move omitting size and Z-order flags so Win11 DWM Acrylic avoids
+    /// surface reallocation and topmost Z-order thrashing during spring animations.
+    /// </summary>
+    public static void MoveWindowFast(IntPtr hwnd, int pxLeft, int pxTop)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        Interop.NativeMethods.SetWindowPos(
+            hwnd,
+            IntPtr.Zero,
+            pxLeft,
+            pxTop,
+            0,
+            0,
+            Interop.NativeMethods.SWP_NOSIZE |
+            Interop.NativeMethods.SWP_NOZORDER |
+            Interop.NativeMethods.SWP_NOACTIVATE);
+    }
+
     public static double GetMonitorScale(WinForms.Screen screen)
     {
         var wa = screen.WorkingArea;

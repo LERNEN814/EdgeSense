@@ -170,7 +170,8 @@ public partial class App : Application
         _handleWindow = new EdgeHandleWindow(
             _config,
             _configStore,
-            enableFullscreenMonitor: !options.IsSmokeTest);
+            enableFullscreenMonitor: !options.IsSmokeTest,
+            animator: _springAnimator);
         _handleWindow.HoverOpenRequested += OnHandleHoverOpenRequested;
         _handleWindow.DragDropWakeRequested += OnHandleDragDropWakeRequested;
         _handleWindow.DragDropLeft += OnHandleDragDropLeft;

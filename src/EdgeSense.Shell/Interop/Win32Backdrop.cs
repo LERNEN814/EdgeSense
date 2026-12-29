@@ -84,12 +84,34 @@ public static class Win32Backdrop
             ref backdropType,
             sizeof(int));
 
+        DisableDwmTransitions(window);
+
         if (backdropHr == 0)
         {
             return true;
         }
 
         return ApplyCompositionAcrylicFallback(hwnd, darkTheme);
+    }
+
+    /// <summary>
+    /// Disables Windows default DWM show/hide animations so custom spring transitions never double-animate.
+    /// </summary>
+    public static void DisableDwmTransitions(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        int disable = 1;
+        _ = NativeMethods.DwmSetWindowAttribute(
+            hwnd,
+            NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED,
+            ref disable,
+            sizeof(int));
     }
 
     /// <summary>

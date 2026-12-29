@@ -35,6 +35,9 @@ public partial class QuickMenuWindow : Window
     private MonitorLayoutHelper.ResolvedMonitorLayout? _activeLayout;
     private DockRect _targetRectDip;
     private DockRect _handleRectDip;
+    private IntPtr _cachedHwnd;
+    private int _targetBaseLeftPx;
+    private int _targetBaseTopPx;
     private double _currentSlideOffsetDip;
     private long _outsideSinceTimestamp;
     private bool _isClosingHide;
@@ -110,6 +113,7 @@ public partial class QuickMenuWindow : Window
         double top = Math.Clamp(handleCenterY - menuHeight / 2.0, minTop, maxTop);
 
         _targetRectDip = new DockRect(left, top, MenuWidthDip, menuHeight);
+        (_targetBaseLeftPx, _targetBaseTopPx) = MonitorLayoutHelper.ComputePhysicalTopLeft(layout, _targetRectDip);
 
         ShowActivated = !dropWakeMode;
         Win32Backdrop.SetNoActivate(this, noActivate: dropWakeMode);
@@ -117,11 +121,24 @@ public partial class QuickMenuWindow : Window
         if (!IsVisible)
         {
             _currentSlideOffsetDip = SlideOffsetDip;
+            ContentRoot.Opacity = 0.25;
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 layout,
                 _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
             Show();
+        }
+        else
+        {
+            MonitorLayoutHelper.PlaceWindowPhysical(
+                this,
+                layout,
+                _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
+        }
+
+        if (_cachedHwnd == IntPtr.Zero)
+        {
+            _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         }
 
         if (!dropWakeMode)
@@ -134,6 +151,7 @@ public partial class QuickMenuWindow : Window
             _hoverLeaveTimer.Stop();
         }
 
+        double scale = layout.Scale;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -141,14 +159,26 @@ public partial class QuickMenuWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = 0.25 + 0.75 * progress;
                 }
-            });
+            },
+            SpringPresets.SnappyOpen,
+            onSettled: () => ContentRoot.Opacity = 1.0);
     }
 
     public void ScheduleDropWakeClose(int delayMs = 150)
@@ -193,6 +223,7 @@ public partial class QuickMenuWindow : Window
         _isDropWake = false;
         _isDragInsideMenu = false;
 
+        double scale = _activeLayout?.Scale ?? 1.0;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -200,19 +231,31 @@ public partial class QuickMenuWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = Math.Clamp(progress, 0.0, 1.0);
                 }
             },
+            SpringPresets.CrispClose,
             onSettled: () =>
             {
                 if (_isClosingHide)
                 {
                     Hide();
+                    ContentRoot.Opacity = 1.0;
                     _isClosingHide = false;
                     DropBanner.Visibility = Visibility.Collapsed;
                 }
@@ -221,6 +264,7 @@ public partial class QuickMenuWindow : Window
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
+        _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         Win32Backdrop.ApplyAcrylic(this, darkTheme: true);
         Win32Backdrop.SetNoActivate(this, noActivate: _isDropWake);
         if (_activeLayout is not null)

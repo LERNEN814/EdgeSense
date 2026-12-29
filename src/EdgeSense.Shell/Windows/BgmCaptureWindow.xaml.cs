@@ -43,11 +43,14 @@ public partial class BgmCaptureWindow : Window
     private readonly Action? _onVaultUpdated;
     private readonly Action? _onOpenSettingsRequested;
     private readonly WasapiLoopbackRecorder _recorder = new();
-    private readonly Rectangle[] _waveBars;
+    private readonly ScaleTransform[] _waveScales;
 
     private MonitorLayoutHelper.ResolvedMonitorLayout? _activeLayout;
     private DockRect _handleRectDip;
     private DockRect _targetRectDip;
+    private IntPtr _cachedHwnd;
+    private int _targetBaseLeftPx;
+    private int _targetBaseTopPx;
     private double _currentSlideOffsetDip;
     private bool _isClosingHide;
     private bool _allowClose;
@@ -89,10 +92,10 @@ public partial class BgmCaptureWindow : Window
         Win32Backdrop.ConfigureAcrylicWindowChrome(this);
         InitializeComponent();
 
-        _waveBars =
+        _waveScales =
         [
-            WaveBar0, WaveBar1, WaveBar2, WaveBar3, WaveBar4, WaveBar5,
-            WaveBar6, WaveBar7, WaveBar8, WaveBar9, WaveBar10, WaveBar11
+            WaveScale0, WaveScale1, WaveScale2, WaveScale3, WaveScale4, WaveScale5,
+            WaveScale6, WaveScale7, WaveScale8, WaveScale9, WaveScale10, WaveScale11
         ];
 
         SourceInitialized += OnSourceInitialized;
@@ -225,6 +228,7 @@ public partial class BgmCaptureWindow : Window
         }
 
         _isClosingHide = true;
+        double scale = _activeLayout?.Scale ?? 1.0;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -232,19 +236,31 @@ public partial class BgmCaptureWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = Math.Clamp(progress, 0.0, 1.0);
                 }
             },
+            SpringPresets.CrispClose,
             onSettled: () =>
             {
                 if (_isClosingHide)
                 {
                     Hide();
+                    ContentRoot.Opacity = 1.0;
                     _isClosingHide = false;
                 }
             });
@@ -268,10 +284,12 @@ public partial class BgmCaptureWindow : Window
         double top = Math.Clamp(handleCenterY - CapsuleHeightDip / 2.0, minTop, maxTop);
 
         _targetRectDip = new DockRect(left, top, CapsuleWidthDip, CapsuleHeightDip);
+        (_targetBaseLeftPx, _targetBaseTopPx) = MonitorLayoutHelper.ComputePhysicalTopLeft(layout, _targetRectDip);
 
         if (!IsVisible)
         {
             _currentSlideOffsetDip = SlideOffsetDip;
+            ContentRoot.Opacity = 0.25;
             MonitorLayoutHelper.PlaceWindowPhysical(
                 this,
                 layout,
@@ -286,8 +304,14 @@ public partial class BgmCaptureWindow : Window
                 _targetRectDip with { Left = _targetRectDip.Left + _currentSlideOffsetDip });
         }
 
+        if (_cachedHwnd == IntPtr.Zero)
+        {
+            _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        }
+
         Activate();
 
+        double scale = layout.Scale;
         _animator.AnimateTo(
             SlideChannelKey,
             _currentSlideOffsetDip,
@@ -295,14 +319,26 @@ public partial class BgmCaptureWindow : Window
             x =>
             {
                 _currentSlideOffsetDip = x;
-                if (_activeLayout is not null && IsVisible)
+                if (IsVisible)
                 {
-                    MonitorLayoutHelper.PlaceWindowPhysical(
-                        this,
-                        _activeLayout,
-                        _targetRectDip with { Left = _targetRectDip.Left + x });
+                    if (_cachedHwnd != IntPtr.Zero)
+                    {
+                        MonitorLayoutHelper.MoveWindowFast(_cachedHwnd, _targetBaseLeftPx + (int)Math.Round(x * scale), _targetBaseTopPx);
+                    }
+                    else if (_activeLayout is not null)
+                    {
+                        MonitorLayoutHelper.PlaceWindowPhysical(
+                            this,
+                            _activeLayout,
+                            _targetRectDip with { Left = _targetRectDip.Left + x });
+                    }
+
+                    double progress = 1.0 - Math.Clamp(Math.Abs(x) / SlideOffsetDip, 0.0, 1.0);
+                    ContentRoot.Opacity = 0.25 + 0.75 * progress;
                 }
-            });
+            },
+            SpringPresets.SnappyOpen,
+            onSettled: () => ContentRoot.Opacity = 1.0);
     }
 
     private void PrepareRecordingUi(int durationSeconds)
@@ -333,11 +369,11 @@ public partial class BgmCaptureWindow : Window
         _smoothedLevel = _smoothedLevel * 0.45 + clamped * 0.55;
         _wavePhase++;
 
-        for (int i = 0; i < _waveBars.Length; i++)
+        for (int i = 0; i < _waveScales.Length; i++)
         {
             double waveMod = 0.78 + 0.22 * Math.Sin((_wavePhase * 0.45) + i * 0.65);
             double height = 6.0 + (_smoothedLevel * 28.0 * WaveformProfile[i] * waveMod);
-            _waveBars[i].Height = Math.Clamp(height, 6.0, 34.0);
+            _waveScales[i].ScaleY = Math.Clamp(height / 34.0, 0.18, 1.0);
         }
     }
 
@@ -488,6 +524,7 @@ public partial class BgmCaptureWindow : Window
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
+        _cachedHwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         Win32Backdrop.ApplyAcrylic(this, darkTheme: true);
         Win32Backdrop.SetNoActivate(this, noActivate: false);
         if (_activeLayout is not null)
