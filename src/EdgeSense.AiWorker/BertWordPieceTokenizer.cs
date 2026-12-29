@@ -52,13 +52,38 @@ internal sealed class BertWordPieceTokenizer
             throw new ArgumentOutOfRangeException(nameof(sequenceLength), "Sequence length must be at least 3.");
         }
 
-        var tokenIds = TokenizeToIds(text);
-        var maxContentTokens = sequenceLength - 2;
-        var count = Math.Min(tokenIds.Count, maxContentTokens);
-
         var inputIds = new long[sequenceLength];
         var attentionMask = new long[sequenceLength];
         var tokenTypeIds = new long[sequenceLength];
+        EncodeInto(text, inputIds, attentionMask, tokenTypeIds);
+        return new WordPieceEncoding(inputIds, attentionMask, tokenTypeIds);
+    }
+
+    internal void EncodeInto(
+        string text,
+        Span<long> inputIds,
+        Span<long> attentionMask,
+        Span<long> tokenTypeIds)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        int sequenceLength = inputIds.Length;
+        if (sequenceLength < 3)
+        {
+            throw new ArgumentOutOfRangeException(nameof(inputIds), "Sequence length must be at least 3.");
+        }
+
+        if (attentionMask.Length != sequenceLength || tokenTypeIds.Length != sequenceLength)
+        {
+            throw new ArgumentException("All destination token spans must match sequence length.");
+        }
+
+        inputIds.Clear();
+        attentionMask.Clear();
+        tokenTypeIds.Clear();
+
+        var tokenIds = TokenizeToIds(text);
+        var maxContentTokens = sequenceLength - 2;
+        var count = Math.Min(tokenIds.Count, maxContentTokens);
 
         inputIds[0] = ClsTokenId;
         attentionMask[0] = 1;
@@ -79,8 +104,6 @@ internal sealed class BertWordPieceTokenizer
                 inputIds[i] = PadTokenId;
             }
         }
-
-        return new WordPieceEncoding(inputIds, attentionMask, tokenTypeIds);
     }
 
     internal List<int> TokenizeToIds(string text)

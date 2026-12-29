@@ -211,4 +211,121 @@ public sealed class WorkerEnginesTests
 
         Assert.All(encodedLong.AttentionMask, static m => Assert.Equal(1L, m));
     }
+
+    [Fact]
+    public void PpOcrEngine_BuildWidthSortedBatches_SortsAscendingAndSplitsWideOutliers()
+    {
+        var crops = new List<PpOcrEngine.CropSpec>();
+        // Mix 10 short crops (80..120px) with 2 wide outliers (1800px, 2200px) in scrambled order
+        crops.Add(new PpOcrEngine.CropSpec(new EdgeSense.Core.Ocr.OcrNormalizedRect(0.0, 0.0, 0.9, 0.03), 0, 0, 1800, 48, 1800));
+        for (int i = 0; i < 10; i++)
+        {
+            int w = 80 + (i % 5) * 10;
+            crops.Add(new PpOcrEngine.CropSpec(new EdgeSense.Core.Ocr.OcrNormalizedRect(0.0, 0.1 + i * 0.05, 0.1, 0.03), 0, i * 50, w, 48, w));
+        }
+        crops.Add(new PpOcrEngine.CropSpec(new EdgeSense.Core.Ocr.OcrNormalizedRect(0.0, 0.8, 0.95, 0.03), 0, 800, 2200, 48, 2200));
+
+        var batches = PpOcrEngine.BuildWidthSortedBatches(crops);
+
+        Assert.True(batches.Count >= 2);
+        // Short crops must NOT share a batch with the 1800px/2200px wide outliers
+        Assert.All(batches[0], c => Assert.True(c.ScaledWidth <= 120));
+        Assert.Equal(10, batches[0].Count);
+        Assert.Equal(crops.Count, batches.Sum(b => b.Count));
+        // Ascending width ordering preserved across batches
+        var flattened = batches.SelectMany(b => b).ToList();
+        for (int i = 1; i < flattened.Count; i++)
+        {
+            Assert.True(flattened[i].ScaledWidth >= flattened[i - 1].ScaledWidth);
+        }
+    }
+
+    [Fact]
+    public void MdxFft5120_ScratchOverload_MatchesDefault_AndParallelStftPreservesPrecision()
+    {
+        const int n = BgmModelManager.DefaultFftSize;
+        var reA = new double[n];
+        var imA = new double[n];
+        var rng = new Random(123);
+        for (int i = 0; i < n; i++)
+        {
+            reA[i] = rng.NextDouble() * 2.0 - 1.0;
+            imA[i] = rng.NextDouble() * 2.0 - 1.0;
+        }
+
+        var reB = (double[])reA.Clone();
+        var imB = (double[])imA.Clone();
+        var workRe = new double[n];
+        var workIm = new double[n];
+
+        MdxVocalSeparator.Fft5120(reA, imA, inverse: false);
+        MdxVocalSeparator.Fft5120(reB, imB, workRe, workIm, inverse: false);
+
+        for (int i = 0; i < n; i++)
+        {
+            Assert.Equal(reA[i], reB[i]);
+            Assert.Equal(imA[i], imB[i]);
+        }
+
+        // Verify double-precision inverse FFT roundtrip < 1e-12
+        MdxVocalSeparator.Fft5120(reB, imB, workRe, workIm, inverse: true);
+        MdxVocalSeparator.Fft5120(reA, imA, inverse: true);
+        for (int i = 0; i < n; i++)
+        {
+            Assert.True(Math.Abs(reA[i] - reB[i]) < 1e-12);
+            Assert.True(Math.Abs(imA[i] - imB[i]) < 1e-12);
+        }
+
+        // Verify 8s parallel float32 STFT -> iSTFT precision matches existing < 1e-4f contract
+        const int sampleCount = 44100 * 8;
+        var signal = new float[sampleCount];
+        for (int i = 0; i < sampleCount; i++)
+        {
+            signal[i] = (float)(0.5 * Math.Sin(2.0 * Math.PI * 440.0 * i / 44100.0) + 0.3 * Math.Cos(2.0 * Math.PI * 1760.0 * i / 44100.0));
+        }
+
+        MdxVocalSeparator.ForwardStft(signal, out var specRe, out var specIm, out var frames);
+        var rec = MdxVocalSeparator.InverseStft(specRe, specIm, frames, sampleCount);
+        float maxErr = 0f;
+        for (int i = 0; i < sampleCount; i++)
+        {
+            maxErr = MathF.Max(maxErr, MathF.Abs(signal[i] - rec[i]));
+        }
+
+        Assert.True(maxErr < 1e-4f, $"Parallel STFT roundtrip error {maxErr:E3} exceeded 1e-4.");
+    }
+
+    [Fact]
+    public void BertWordPieceTokenizer_EncodeInto_MatchesEncode_AcrossRepeatedCalls()
+    {
+        var vocab = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["[PAD]"] = 0,
+            ["[UNK]"] = 100,
+            ["[CLS]"] = 101,
+            ["[SEP]"] = 102,
+            ["hello"] = 7592,
+            ["world"] = 2088,
+            ["上"] = 677,
+            ["周"] = 1453
+        };
+        var tokenizer = new BertWordPieceTokenizer(vocab);
+        var ids = new long[16];
+        var mask = new long[16];
+        var types = new long[16];
+
+        // First encode a longer string filling most slots
+        var longRef = tokenizer.Encode("hello world hello world hello world 上周", sequenceLength: 16);
+        tokenizer.EncodeInto("hello world hello world hello world 上周", ids, mask, types);
+        Assert.Equal(longRef.InputIds, ids);
+        Assert.Equal(longRef.AttentionMask, mask);
+        Assert.Equal(longRef.TokenTypeIds, types);
+
+        // Next encode a short string into the SAME buffers -> stale tail tokens must be cleared to 0
+        var shortRef = tokenizer.Encode("上周", sequenceLength: 16);
+        tokenizer.EncodeInto("上周", ids, mask, types);
+        Assert.Equal(shortRef.InputIds, ids);
+        Assert.Equal(shortRef.AttentionMask, mask);
+        Assert.Equal(shortRef.TokenTypeIds, types);
+    }
 }

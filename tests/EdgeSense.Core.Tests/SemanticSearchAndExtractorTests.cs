@@ -516,14 +516,26 @@ public sealed class SemanticSearchAndExtractorTests : IDisposable
 
         var firstEventTcs = new TaskCompletionSource<VaultIndexProgressEventArgs>(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondEventTcs = new TaskCompletionSource<VaultIndexProgressEventArgs>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var secondDoneTcs = new TaskCompletionSource<VaultIndexProgressEventArgs>(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        int progressCount = 0;
 
         await using var indexer = new VaultSemanticIndexer(
             vault, extractor, store, readyModelManager, () => config, calc);
         indexer.ProgressChanged += (_, args) =>
         {
-            firstEventTcs.TrySetResult(args);
+            int count = Interlocked.Increment(ref progressCount);
+            if (count == 1)
+            {
+                firstEventTcs.TrySetResult(args);
+            }
+            else if (count == 2)
+            {
+                secondEventTcs.TrySetResult(args);
+            }
+
             if (args.Stats.IndexedItems == 2 && !args.IsIndexing)
             {
                 secondDoneTcs.TrySetResult(args);
@@ -540,8 +552,8 @@ public sealed class SemanticSearchAndExtractorTests : IDisposable
         await vault.AddTextAsync("Second item after transient recovery", "Item2", "test");
         await indexer.EnqueueAllPendingAsync();
 
-        // Wait through the second transient error and verify recovery on the third call.
-        await Task.Delay(150);
+        // Wait deterministically for the second transient error batch to complete before triggering attempt 3.
+        await secondEventTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         if (Volatile.Read(ref attempt) < 3)
         {
             await indexer.EnqueueAllPendingAsync();

@@ -112,7 +112,7 @@ public sealed partial class MdxVocalSeparator : IDisposable
                 rImag,
                 numFrames,
                 BgmModelManager.DefaultCompensate,
-                chunkInput => RunModelChunk(chunkInput, ct));
+                (chunkInput, consumeOutput) => RunModelChunk(chunkInput, consumeOutput, ct));
 
             var instLeft = InverseStft(outLReal, outLImag, numFrames, sampleCount);
             var instRight = InverseStft(outRReal, outRImag, numFrames, sampleCount);
@@ -166,17 +166,25 @@ public sealed partial class MdxVocalSeparator : IDisposable
         }
     }
 
-    private float[] RunModelChunk(float[] chunkInput, CancellationToken ct)
+    private void RunModelChunk(
+        ReadOnlyMemory<float> chunkInput,
+        Action<ReadOnlySpan<float>> consumeOutput,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var tensor = new DenseTensor<float>(chunkInput, ChunkInputDims);
+        var tensorMemory = System.Runtime.InteropServices.MemoryMarshal.TryGetArray(chunkInput, out var segment) && segment.Array is not null
+            ? segment.Array.AsMemory(segment.Offset, segment.Count)
+            : chunkInput.ToArray().AsMemory();
+        var tensor = new DenseTensor<float>(tensorMemory, ChunkInputDims);
+
         var inputs = new[] { NamedOnnxValue.CreateFromTensor(BgmModelManager.DefaultInputName, tensor) };
 
         using var results = _session!.Run(inputs);
         var outTensor = results.First(static r => r.Name == BgmModelManager.DefaultOutputName).AsTensor<float>();
-        return outTensor is DenseTensor<float> dense
-            ? dense.Buffer.ToArray()
-            : outTensor.ToArray();
+        var span = outTensor is DenseTensor<float> dense
+            ? dense.Buffer.Span
+            : outTensor.ToArray().AsSpan();
+        consumeOutput(span);
     }
 
     private void EnsureSessionLoaded(string modelPath, IReadOnlyList<OcrExecutionTarget> chain)

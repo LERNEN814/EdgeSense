@@ -17,11 +17,19 @@ public sealed class OpenVinoEmbeddingEngine : IDisposable
     private readonly EdgeSensePaths _paths;
     private readonly EmbeddingModelManager _modelManager;
     private readonly SemaphoreSlim _inferLock = new(1, 1);
+    private readonly long[] _inputIdsBuffer = new long[EmbeddingModelManager.DefaultStaticSequenceLength];
+    private readonly long[] _attentionMaskBuffer = new long[EmbeddingModelManager.DefaultStaticSequenceLength];
+    private readonly long[] _tokenTypeIdsBuffer = new long[EmbeddingModelManager.DefaultStaticSequenceLength];
 
     private OvCore? _core;
     private Model? _model;
     private CompiledModel? _compiledModel;
     private InferRequest? _inferRequest;
+    private Tensor? _inIdsTensor;
+    private Tensor? _inMaskTensor;
+    private Tensor? _inTypeTensor;
+    private Tensor? _outTensor;
+    private bool _canReuseRequestTensors;
     private BertWordPieceTokenizer? _tokenizer;
     private EmbeddingDevicePreference? _loadedPreference;
     private string? _activeDeviceLabel;
@@ -73,27 +81,41 @@ public sealed class OpenVinoEmbeddingEngine : IDisposable
             const int seqLen = EmbeddingModelManager.DefaultStaticSequenceLength;
             const int dim = EmbeddingModelManager.EmbeddingDimension;
             var vectors = new List<float[]>(request.Texts.Count);
-            var inputShape = new Shape(new long[] { 1L, seqLen });
+            using var inputShape = new Shape(new long[] { 1L, seqLen });
 
             for (var i = 0; i < request.Texts.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 var text = request.Texts[i] ?? string.Empty;
-                var encoded = _tokenizer!.Encode(text, seqLen);
+                _tokenizer!.EncodeInto(text, _inputIdsBuffer, _attentionMaskBuffer, _tokenTypeIdsBuffer);
 
-                using var inputIdsTensor = new Tensor(inputShape, encoded.InputIds);
-                using var maskTensor = new Tensor(inputShape, encoded.AttentionMask);
-                using var typeTensor = new Tensor(inputShape, encoded.TokenTypeIds);
+                float[] clsVector;
+                if (_canReuseRequestTensors &&
+                    _inIdsTensor is not null &&
+                    _inMaskTensor is not null &&
+                    _inTypeTensor is not null &&
+                    _outTensor is not null)
+                {
+                    try
+                    {
+                        _inIdsTensor.set_data(_inputIdsBuffer);
+                        _inMaskTensor.set_data(_attentionMaskBuffer);
+                        _inTypeTensor.set_data(_tokenTypeIdsBuffer);
+                        _inferRequest!.infer();
+                        // Output shape is [1, 256, 512]; token index 0 ([CLS]) occupies the first 512 floats.
+                        clsVector = _outTensor.get_data<float>(dim);
+                    }
+                    catch
+                    {
+                        _canReuseRequestTensors = false;
+                        clsVector = InferWithFreshTensors(inputShape, dim);
+                    }
+                }
+                else
+                {
+                    clsVector = InferWithFreshTensors(inputShape, dim);
+                }
 
-                _inferRequest!.set_tensor("input_ids", inputIdsTensor);
-                _inferRequest.set_tensor("attention_mask", maskTensor);
-                _inferRequest.set_tensor("token_type_ids", typeTensor);
-
-                _inferRequest.infer();
-
-                using var outTensor = _inferRequest.get_tensor("last_hidden_state");
-                // Output shape is [1, 256, 512]; token index 0 ([CLS]) occupies the first 512 floats.
-                var clsVector = outTensor.get_data<float>(dim);
                 L2NormalizeInPlace(clsVector);
                 vectors.Add(clsVector);
             }
@@ -197,6 +219,7 @@ public sealed class OpenVinoEmbeddingEngine : IDisposable
 
                 _compiledModel = compiled;
                 _inferRequest = request;
+                TryCacheRequestTensors(request);
                 _loadedPreference = preference;
                 _activeDeviceLabel = FormatDeviceLabel(_core, deviceName);
                 return;
@@ -325,8 +348,54 @@ public sealed class OpenVinoEmbeddingEngine : IDisposable
         }
     }
 
+    private float[] InferWithFreshTensors(Shape inputShape, int dim)
+    {
+        using var inputIdsTensor = new Tensor(inputShape, _inputIdsBuffer);
+        using var maskTensor = new Tensor(inputShape, _attentionMaskBuffer);
+        using var typeTensor = new Tensor(inputShape, _tokenTypeIdsBuffer);
+
+        _inferRequest!.set_tensor("input_ids", inputIdsTensor);
+        _inferRequest.set_tensor("attention_mask", maskTensor);
+        _inferRequest.set_tensor("token_type_ids", typeTensor);
+
+        _inferRequest.infer();
+
+        using var outTensor = _inferRequest.get_tensor("last_hidden_state");
+        return outTensor.get_data<float>(dim);
+    }
+
+    private void TryCacheRequestTensors(InferRequest request)
+    {
+        try
+        {
+            _inIdsTensor = request.get_tensor("input_ids");
+            _inMaskTensor = request.get_tensor("attention_mask");
+            _inTypeTensor = request.get_tensor("token_type_ids");
+            _outTensor = request.get_tensor("last_hidden_state");
+            _canReuseRequestTensors = true;
+        }
+        catch
+        {
+            DisposeCachedTensors();
+        }
+    }
+
+    private void DisposeCachedTensors()
+    {
+        _canReuseRequestTensors = false;
+        _outTensor?.Dispose();
+        _outTensor = null;
+        _inTypeTensor?.Dispose();
+        _inTypeTensor = null;
+        _inMaskTensor?.Dispose();
+        _inMaskTensor = null;
+        _inIdsTensor?.Dispose();
+        _inIdsTensor = null;
+    }
+
     private void DisposeCompiledPipeline()
     {
+        DisposeCachedTensors();
         _inferRequest?.Dispose();
         _inferRequest = null;
         _compiledModel?.Dispose();

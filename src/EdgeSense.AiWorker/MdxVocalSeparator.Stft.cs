@@ -1,3 +1,4 @@
+using System.Buffers;
 using EdgeSense.Core.Audio;
 
 namespace EdgeSense.AiWorker;
@@ -29,18 +30,26 @@ public sealed partial class MdxVocalSeparator
     /// </summary>
     internal static void Fft5120(double[] real, double[] imag, bool inverse)
     {
+        var workRe = new double[FftSize];
+        var workIm = new double[FftSize];
+        Fft5120(real, imag, workRe, workIm, inverse);
+    }
+
+    /// <summary>
+    /// Allocation-free in-place 5120-point FFT/iFFT reusing caller-provided scratch buffers.
+    /// </summary>
+    internal static void Fft5120(double[] real, double[] imag, double[] workRe, double[] workIm, bool inverse)
+    {
         ArgumentNullException.ThrowIfNull(real);
         ArgumentNullException.ThrowIfNull(imag);
-        if (real.Length < FftSize || imag.Length < FftSize)
+        ArgumentNullException.ThrowIfNull(workRe);
+        ArgumentNullException.ThrowIfNull(workIm);
+        if (real.Length < FftSize || imag.Length < FftSize || workRe.Length < FftSize || workIm.Length < FftSize)
         {
-            throw new ArgumentException($"Input buffers must have length >= {FftSize}.");
+            throw new ArgumentException($"Input and scratch buffers must have length >= {FftSize}.");
         }
 
         var sign = inverse ? -1.0 : 1.0;
-
-        // 5 rows x 1024 columns
-        var workRe = new double[FftSize];
-        var workIm = new double[FftSize];
 
         // 1. 5-point DFT across stride-1024 elements + 5120-pt twiddle multiplication
         for (var n2 = 0; n2 < Radix2Size; n2++)
@@ -134,58 +143,106 @@ public sealed partial class MdxVocalSeparator
 
     /// <summary>
     /// Computes the centered 5120-point STFT (<c>hop_length=1024</c>, periodic Hann window, <c>dim_f=2560</c> bins)
-    /// matching <c>UVR-MDX-NET-Inst_HQ_4.onnx</c> preprocessing.
+    /// matching <c>UVR-MDX-NET-Inst_HQ_4.onnx</c> preprocessing across multiple CPU cores with zero per-frame allocations.
     /// </summary>
+    internal static void ForwardStft(
+        float[] signal,
+        out float[] real,
+        out float[] imag,
+        out int numFrames)
+    {
+        ArgumentNullException.ThrowIfNull(signal);
+        ForwardStftCore(signal.AsMemory(), out real, out imag, out numFrames);
+    }
+
     internal static void ForwardStft(
         ReadOnlySpan<float> signal,
         out float[] real,
         out float[] imag,
         out int numFrames)
     {
-        if (signal.IsEmpty)
+        ForwardStftCore(signal.ToArray().AsMemory(), out real, out imag, out numFrames);
+    }
+
+    private static void ForwardStftCore(
+        ReadOnlyMemory<float> signalMemory,
+        out float[] real,
+        out float[] imag,
+        out int numFrames)
+    {
+        if (signalMemory.IsEmpty)
         {
-            throw new ArgumentException("Signal must be non-empty.", nameof(signal));
+            throw new ArgumentException("Signal must be non-empty.", nameof(signalMemory));
         }
 
-        var paddedLen = signal.Length + FftSize; // center=True pads HalfFft on both sides
-        numFrames = (paddedLen - FftSize) / HopLength + 1;
+        var signalLen = signalMemory.Length;
+        var paddedLen = signalLen + FftSize; // center=True pads HalfFft on both sides
+        var frames = (paddedLen - FftSize) / HopLength + 1;
+        numFrames = frames;
 
-        real = new float[DimF * numFrames];
-        imag = new float[DimF * numFrames];
+        var outReal = new float[DimF * frames];
+        var outImag = new float[DimF * frames];
 
-        var frameRe = new double[FftSize];
-        var frameIm = new double[FftSize];
-
-        for (var t = 0; t < numFrames; t++)
-        {
-            var start = t * HopLength;
-            for (var i = 0; i < FftSize; i++)
+        Parallel.For(
+            0,
+            frames,
+            static () => (new double[FftSize], new double[FftSize], new double[FftSize], new double[FftSize]),
+            (t, _, scratch) =>
             {
-                var srcIdx = start + i - HalfFft;
-                frameRe[i] = (uint)srcIdx < (uint)signal.Length
-                    ? signal[srcIdx] * PeriodicHannWindow[i]
-                    : 0.0;
-                frameIm[i] = 0.0;
-            }
+                var (frameRe, frameIm, workRe, workIm) = scratch;
+                var sig = signalMemory.Span;
+                var start = t * HopLength;
+                for (var i = 0; i < FftSize; i++)
+                {
+                    var srcIdx = start + i - HalfFft;
+                    frameRe[i] = (uint)srcIdx < (uint)sig.Length
+                        ? sig[srcIdx] * PeriodicHannWindow[i]
+                        : 0.0;
+                    frameIm[i] = 0.0;
+                }
 
-            Fft5120(frameRe, frameIm, inverse: false);
+                Fft5120(frameRe, frameIm, workRe, workIm, inverse: false);
 
-            for (var f = 0; f < DimF; f++)
-            {
-                var idx = f * numFrames + t;
-                real[idx] = (float)frameRe[f];
-                imag[idx] = (float)frameIm[f];
-            }
-        }
+                for (var f = 0; f < DimF; f++)
+                {
+                    var idx = f * frames + t;
+                    outReal[idx] = (float)frameRe[f];
+                    outImag[idx] = (float)frameIm[f];
+                }
+
+                return scratch;
+            },
+            static _ => { });
+
+        real = outReal;
+        imag = outImag;
     }
 
     /// <summary>
     /// Computes the centered inverse STFT (<c>n_fft=5120</c>, <c>hop_length=1024</c>, zero Nyquist bin, conjugate symmetry)
-    /// returning exact reconstructed samples of <paramref name="outputLength"/>.
+    /// using parallel frame iFFTs followed by deterministic single-threaded overlap-add reconstruction.
     /// </summary>
+    internal static float[] InverseStft(
+        float[] real,
+        float[] imag,
+        int numFrames,
+        int outputLength)
+    {
+        ArgumentNullException.ThrowIfNull(real);
+        ArgumentNullException.ThrowIfNull(imag);
+        return InverseStftCore(real.AsMemory(), imag.AsMemory(), numFrames, outputLength);
+    }
+
     internal static float[] InverseStft(
         ReadOnlySpan<float> real,
         ReadOnlySpan<float> imag,
+        int numFrames,
+        int outputLength) =>
+        InverseStftCore(real.ToArray().AsMemory(), imag.ToArray().AsMemory(), numFrames, outputLength);
+
+    private static float[] InverseStftCore(
+        ReadOnlyMemory<float> realMemory,
+        ReadOnlyMemory<float> imagMemory,
         int numFrames,
         int outputLength)
     {
@@ -200,59 +257,91 @@ public sealed partial class MdxVocalSeparator
         }
 
         var required = DimF * numFrames;
-        if (real.Length < required || imag.Length < required)
+        if (realMemory.Length < required || imagMemory.Length < required)
         {
             throw new ArgumentException($"Spectrogram buffers must have length >= {required}.");
         }
 
         var paddedLen = outputLength + FftSize;
-        var acc = new double[paddedLen];
-        var winEnv = new double[paddedLen];
+        var frameSamples = ArrayPool<double>.Shared.Rent(numFrames * FftSize);
+        var acc = ArrayPool<double>.Shared.Rent(paddedLen);
+        var winEnv = ArrayPool<double>.Shared.Rent(paddedLen);
 
-        var frameRe = new double[FftSize];
-        var frameIm = new double[FftSize];
-
-        for (var t = 0; t < numFrames; t++)
+        try
         {
-            frameRe[0] = real[t];
-            frameIm[0] = imag[t];
+            Array.Clear(acc, 0, paddedLen);
+            Array.Clear(winEnv, 0, paddedLen);
 
-            for (var f = 1; f < DimF; f++)
+            Parallel.For(
+                0,
+                numFrames,
+                static () => (new double[FftSize], new double[FftSize], new double[FftSize], new double[FftSize]),
+                (t, _, scratch) =>
+                {
+                    var (frameRe, frameIm, workRe, workIm) = scratch;
+                    var reSpan = realMemory.Span;
+                    var imSpan = imagMemory.Span;
+
+                    frameRe[0] = reSpan[t];
+                    frameIm[0] = imSpan[t];
+
+                    for (var f = 1; f < DimF; f++)
+                    {
+                        var idx = f * numFrames + t;
+                        var re = reSpan[idx];
+                        var im = imSpan[idx];
+                        frameRe[f] = re;
+                        frameIm[f] = im;
+                        frameRe[FftSize - f] = re;
+                        frameIm[FftSize - f] = -im;
+                    }
+
+                    // Discarded Nyquist bin (2560) padded with 0+0j
+                    frameRe[DimF] = 0.0;
+                    frameIm[DimF] = 0.0;
+
+                    Fft5120(frameRe, frameIm, workRe, workIm, inverse: true);
+
+                    var dstOffset = t * FftSize;
+                    for (var i = 0; i < FftSize; i++)
+                    {
+                        frameSamples[dstOffset + i] = frameRe[i] * PeriodicHannWindow[i];
+                    }
+
+                    return scratch;
+                },
+                static _ => { });
+
+            // Deterministic sequential overlap-add
+            for (var t = 0; t < numFrames; t++)
             {
-                var idx = f * numFrames + t;
-                var re = real[idx];
-                var im = imag[idx];
-                frameRe[f] = re;
-                frameIm[f] = im;
-                frameRe[FftSize - f] = re;
-                frameIm[FftSize - f] = -im;
+                var start = t * HopLength;
+                var limit = Math.Min(FftSize, paddedLen - start);
+                var srcOffset = t * FftSize;
+                for (var i = 0; i < limit; i++)
+                {
+                    var w = PeriodicHannWindow[i];
+                    acc[start + i] += frameSamples[srcOffset + i];
+                    winEnv[start + i] += w * w;
+                }
             }
 
-            // Discarded Nyquist bin (2560) padded with 0+0j
-            frameRe[DimF] = 0.0;
-            frameIm[DimF] = 0.0;
-
-            Fft5120(frameRe, frameIm, inverse: true);
-
-            var start = t * HopLength;
-            var limit = Math.Min(FftSize, paddedLen - start);
-            for (var i = 0; i < limit; i++)
+            var output = new float[outputLength];
+            for (var n = 0; n < outputLength; n++)
             {
-                var w = PeriodicHannWindow[i];
-                acc[start + i] += frameRe[i] * w;
-                winEnv[start + i] += w * w;
+                var m = HalfFft + n;
+                var env = winEnv[m];
+                output[n] = env > 1e-11 ? (float)(acc[m] / env) : 0.0f;
             }
-        }
 
-        var output = new float[outputLength];
-        for (var n = 0; n < outputLength; n++)
+            return output;
+        }
+        finally
         {
-            var m = HalfFft + n;
-            var env = winEnv[m];
-            output[n] = env > 1e-11 ? (float)(acc[m] / env) : 0.0f;
+            ArrayPool<double>.Shared.Return(winEnv);
+            ArrayPool<double>.Shared.Return(acc);
+            ArrayPool<double>.Shared.Return(frameSamples);
         }
-
-        return output;
     }
 
     /// <summary>
@@ -268,6 +357,30 @@ public sealed partial class MdxVocalSeparator
         Func<float[], float[]> chunkInference)
     {
         ArgumentNullException.ThrowIfNull(chunkInference);
+        return RunChunkedSpectrogramPass(
+            lReal,
+            lImag,
+            rReal,
+            rImag,
+            numFrames,
+            compensate,
+            (chunkInputMem, consumeOutput) =>
+            {
+                var copy = chunkInputMem.ToArray();
+                consumeOutput(chunkInference(copy));
+            });
+    }
+
+    internal static (float[] OutLReal, float[] OutLImag, float[] OutRReal, float[] OutRImag) RunChunkedSpectrogramPass(
+        ReadOnlySpan<float> lReal,
+        ReadOnlySpan<float> lImag,
+        ReadOnlySpan<float> rReal,
+        ReadOnlySpan<float> rImag,
+        int numFrames,
+        float compensate,
+        Action<ReadOnlyMemory<float>, Action<ReadOnlySpan<float>>> chunkInference)
+    {
+        ArgumentNullException.ThrowIfNull(chunkInference);
 
         var totalBins = DimF * numFrames;
         var outLReal = new float[totalBins];
@@ -277,67 +390,87 @@ public sealed partial class MdxVocalSeparator
         var weightSum = new float[numFrames];
 
         const int planeStride = DimF * DimT;
-        var chunkInput = new float[4 * planeStride];
+        const int chunkFloats = 4 * planeStride;
+        var chunkInput = ArrayPool<float>.Shared.Rent(chunkFloats);
 
-        var start = 0;
-        while (true)
+        try
         {
-            Array.Clear(chunkInput);
-            var validFrames = Math.Min(DimT, numFrames - start);
-
-            for (var f = 0; f < DimF; f++)
+            var start = 0;
+            while (true)
             {
-                var srcRow = f * numFrames + start;
-                var dstRow = f * DimT;
-                lReal.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(dstRow, validFrames));
-                lImag.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(planeStride + dstRow, validFrames));
-                rReal.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(2 * planeStride + dstRow, validFrames));
-                rImag.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(3 * planeStride + dstRow, validFrames));
-            }
-
-            var chunkOutput = chunkInference(chunkInput);
-            if (chunkOutput.Length < 4 * planeStride)
-            {
-                throw new InvalidOperationException(
-                    $"Expected chunk output length >= {4 * planeStride}, got {chunkOutput.Length}.");
-            }
-
-            var hasPrev = start > 0;
-            var hasNext = start + DimT < numFrames;
-
-            for (var dt = 0; dt < validFrames; dt++)
-            {
-                float w;
-                if (dt < ChunkHopFrames)
-                {
-                    w = hasPrev ? RampUp128[dt] : 1.0f;
-                }
-                else
-                {
-                    w = hasNext ? RampDown128[dt - ChunkHopFrames] : 1.0f;
-                }
-
-                weightSum[start + dt] += w;
-                var wComp = w * compensate;
+                Array.Clear(chunkInput, 0, chunkFloats);
+                var validFrames = Math.Min(DimT, numFrames - start);
 
                 for (var f = 0; f < DimF; f++)
                 {
-                    var dstIdx = f * numFrames + start + dt;
-                    var srcIdx = f * DimT + dt;
-
-                    outLReal[dstIdx] += chunkOutput[srcIdx] * wComp;
-                    outLImag[dstIdx] += chunkOutput[planeStride + srcIdx] * wComp;
-                    outRReal[dstIdx] += chunkOutput[2 * planeStride + srcIdx] * wComp;
-                    outRImag[dstIdx] += chunkOutput[3 * planeStride + srcIdx] * wComp;
+                    var srcRow = f * numFrames + start;
+                    var dstRow = f * DimT;
+                    lReal.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(dstRow, validFrames));
+                    lImag.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(planeStride + dstRow, validFrames));
+                    rReal.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(2 * planeStride + dstRow, validFrames));
+                    rImag.Slice(srcRow, validFrames).CopyTo(chunkInput.AsSpan(3 * planeStride + dstRow, validFrames));
                 }
-            }
 
-            if (!hasNext)
-            {
-                break;
-            }
+                var hasPrev = start > 0;
+                var hasNext = start + DimT < numFrames;
+                var currentStart = start;
+                var consumed = false;
 
-            start += ChunkHopFrames;
+                chunkInference(
+                    chunkInput.AsMemory(0, chunkFloats),
+                    chunkOutput =>
+                    {
+                        if (chunkOutput.Length < chunkFloats)
+                        {
+                            throw new InvalidOperationException(
+                                $"Expected chunk output length >= {chunkFloats}, got {chunkOutput.Length}.");
+                        }
+
+                        consumed = true;
+                        for (var dt = 0; dt < validFrames; dt++)
+                        {
+                            float w;
+                            if (dt < ChunkHopFrames)
+                            {
+                                w = hasPrev ? RampUp128[dt] : 1.0f;
+                            }
+                            else
+                            {
+                                w = hasNext ? RampDown128[dt - ChunkHopFrames] : 1.0f;
+                            }
+
+                            weightSum[currentStart + dt] += w;
+                            var wComp = w * compensate;
+
+                            for (var f = 0; f < DimF; f++)
+                            {
+                                var dstIdx = f * numFrames + currentStart + dt;
+                                var srcIdx = f * DimT + dt;
+
+                                outLReal[dstIdx] += chunkOutput[srcIdx] * wComp;
+                                outLImag[dstIdx] += chunkOutput[planeStride + srcIdx] * wComp;
+                                outRReal[dstIdx] += chunkOutput[2 * planeStride + srcIdx] * wComp;
+                                outRImag[dstIdx] += chunkOutput[3 * planeStride + srcIdx] * wComp;
+                            }
+                        }
+                    });
+
+                if (!consumed)
+                {
+                    throw new InvalidOperationException("Chunk inference callback did not supply an output span.");
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                start += ChunkHopFrames;
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(chunkInput);
         }
 
         for (var t = 0; t < numFrames; t++)

@@ -287,4 +287,73 @@ public sealed class OcrPostProcessorTests
         Assert.False(emptyFallback.UseDirectML);
         Assert.Null(emptyFallback.AdapterIndex);
     }
+
+    [Fact]
+    public void DecodeCtcGreedy_SpanOverload_MatchesArrayOverload_ForSoftmaxAndRawLogits()
+    {
+        var charset = new[] { "A", "B", " " };
+        const int vocabSize = 4; // 0=blank, 1='A', 2='B', 3=' '
+        const int timeSteps = 6;
+        var bounds = new OcrNormalizedRect(0.1, 0.2, 0.4, 0.05);
+
+        // Pre-softmax probabilities: blank, A, A (dup), blank, B, ' '
+        float[] probs =
+        [
+            0.90f, 0.04f, 0.03f, 0.03f,
+            0.02f, 0.91f, 0.04f, 0.03f,
+            0.05f, 0.85f, 0.05f, 0.05f,
+            0.88f, 0.04f, 0.04f, 0.04f,
+            0.01f, 0.03f, 0.92f, 0.04f,
+            0.02f, 0.02f, 0.02f, 0.94f
+        ];
+
+        var expectedProb = OcrPostProcessor.DecodeCtcGreedy(probs, timeSteps, vocabSize, charset, bounds);
+        var spanProb = OcrPostProcessor.DecodeCtcGreedy(probs.AsSpan(), timeSteps, vocabSize, charset, bounds);
+        Assert.Equal("AB ", spanProb.Text);
+        Assert.Equal(expectedProb.Text, spanProb.Text);
+        Assert.InRange(Math.Abs(expectedProb.Confidence - spanProb.Confidence), 0f, 1e-5f);
+        Assert.Equal(expectedProb.Chars, spanProb.Chars);
+
+        // Unnormalized raw logits (including negative numbers)
+        float[] rawLogits =
+        [
+            3.5f, -1.0f, -2.0f, -1.5f,
+            -2.0f, 4.2f, 0.1f, -0.5f,
+            -1.0f, 3.8f, -0.2f, -0.4f,
+            2.9f, -0.5f, -0.8f, -1.0f,
+            -3.0f, 0.2f, 5.1f, -1.2f,
+            -2.0f, -1.0f, -1.5f, 4.0f
+        ];
+
+        var expectedRaw = OcrPostProcessor.DecodeCtcGreedy(rawLogits, timeSteps, vocabSize, charset, bounds);
+        var spanRaw = OcrPostProcessor.DecodeCtcGreedy(rawLogits.AsSpan(), timeSteps, vocabSize, charset, bounds);
+        Assert.Equal("AB ", spanRaw.Text);
+        Assert.Equal(expectedRaw.Text, spanRaw.Text);
+        Assert.InRange(Math.Abs(expectedRaw.Confidence - spanRaw.Confidence), 0f, 1e-5f);
+        Assert.Equal(expectedRaw.Chars, spanRaw.Chars);
+    }
+
+    [Fact]
+    public void ExtractDetBoxes_SpanOverload_MatchesArrayOverload_Exactly()
+    {
+        const int w = 64;
+        const int h = 64;
+        var probMap = new float[w * h];
+        // Draw 3 separated text regions
+        for (int y = 6; y < 12; y++)
+            for (int x = 4; x < 24; x++)
+                probMap[y * w + x] = 0.88f;
+        for (int y = 26; y < 34; y++)
+            for (int x = 10; x < 50; x++)
+                probMap[y * w + x] = 0.92f;
+        for (int y = 48; y < 54; y++)
+            for (int x = 30; x < 58; x++)
+                probMap[y * w + x] = 0.81f;
+
+        var arrayBoxes = OcrPostProcessor.ExtractDetBoxes(probMap, w, h, 1920, 1080);
+        var spanBoxes = OcrPostProcessor.ExtractDetBoxes(probMap.AsSpan(), w, h, 1920, 1080);
+
+        Assert.Equal(3, spanBoxes.Count);
+        Assert.Equal(arrayBoxes, spanBoxes);
+    }
 }

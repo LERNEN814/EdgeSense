@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Numerics.Tensors;
 using System.Text;
 
 namespace EdgeSense.Core.Ocr;
@@ -46,6 +48,23 @@ public static class OcrPostProcessor
         float unclipRatio = 1.5f)
     {
         ArgumentNullException.ThrowIfNull(probMap);
+        return ExtractDetBoxes(probMap.AsSpan(), mapWidth, mapHeight, origWidth, origHeight, binThresh, boxThresh, unclipRatio);
+    }
+
+    /// <summary>
+    /// Zero-copy span overload of <see cref="ExtractDetBoxes(float[], int, int, int, int, float, float, float)"/>
+    /// using pooled BFS buffers.
+    /// </summary>
+    public static IReadOnlyList<OcrNormalizedRect> ExtractDetBoxes(
+        ReadOnlySpan<float> probMap,
+        int mapWidth,
+        int mapHeight,
+        int origWidth,
+        int origHeight,
+        float binThresh = 0.3f,
+        float boxThresh = 0.50f,
+        float unclipRatio = 1.5f)
+    {
         if (mapWidth <= 0 || mapHeight <= 0 || origWidth <= 0 || origHeight <= 0)
         {
             return Array.Empty<OcrNormalizedRect>();
@@ -59,113 +78,122 @@ public static class OcrPostProcessor
                 nameof(probMap));
         }
 
-        var visited = new bool[totalPixels];
-        var stack = new int[totalPixels];
+        var visited = ArrayPool<bool>.Shared.Rent(totalPixels);
+        var stack = ArrayPool<int>.Shared.Rent(totalPixels);
+        Array.Clear(visited, 0, totalPixels);
         var boxes = new List<OcrNormalizedRect>();
 
-        for (var startY = 0; startY < mapHeight; startY++)
+        try
         {
-            var rowOffset = startY * mapWidth;
-            for (var startX = 0; startX < mapWidth; startX++)
+            for (var startY = 0; startY < mapHeight; startY++)
             {
-                var startIdx = rowOffset + startX;
-                if (visited[startIdx] || probMap[startIdx] < binThresh)
+                var rowOffset = startY * mapWidth;
+                for (var startX = 0; startX < mapWidth; startX++)
                 {
-                    continue;
-                }
-
-                visited[startIdx] = true;
-                var sp = 0;
-                stack[sp++] = startIdx;
-
-                var minX = startX;
-                var maxX = startX;
-                var minY = startY;
-                var maxY = startY;
-                var count = 0;
-                var scoreSum = 0.0;
-
-                while (sp > 0)
-                {
-                    var idx = stack[--sp];
-                    var px = idx % mapWidth;
-                    var py = idx / mapWidth;
-
-                    count++;
-                    scoreSum += probMap[idx];
-
-                    if (px < minX) minX = px;
-                    if (px > maxX) maxX = px;
-                    if (py < minY) minY = py;
-                    if (py > maxY) maxY = py;
-
-                    // 8-connected neighbors so thin diagonal strokes stay unified.
-                    for (var dy = -1; dy <= 1; dy++)
+                    var startIdx = rowOffset + startX;
+                    if (visited[startIdx] || probMap[startIdx] < binThresh)
                     {
-                        var ny = py + dy;
-                        if ((uint)ny >= (uint)mapHeight)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        var nRow = ny * mapWidth;
-                        for (var dx = -1; dx <= 1; dx++)
+                    visited[startIdx] = true;
+                    var sp = 0;
+                    stack[sp++] = startIdx;
+
+                    var minX = startX;
+                    var maxX = startX;
+                    var minY = startY;
+                    var maxY = startY;
+                    var count = 0;
+                    var scoreSum = 0.0;
+
+                    while (sp > 0)
+                    {
+                        var idx = stack[--sp];
+                        var px = idx % mapWidth;
+                        var py = idx / mapWidth;
+
+                        count++;
+                        scoreSum += probMap[idx];
+
+                        if (px < minX) minX = px;
+                        if (px > maxX) maxX = px;
+                        if (py < minY) minY = py;
+                        if (py > maxY) maxY = py;
+
+                        // 8-connected neighbors so thin diagonal strokes stay unified.
+                        for (var dy = -1; dy <= 1; dy++)
                         {
-                            if (dx == 0 && dy == 0)
+                            var ny = py + dy;
+                            if ((uint)ny >= (uint)mapHeight)
                             {
                                 continue;
                             }
 
-                            var nx = px + dx;
-                            if ((uint)nx >= (uint)mapWidth)
+                            var nRow = ny * mapWidth;
+                            for (var dx = -1; dx <= 1; dx++)
                             {
-                                continue;
-                            }
+                                if (dx == 0 && dy == 0)
+                                {
+                                    continue;
+                                }
 
-                            var nIdx = nRow + nx;
-                            if (!visited[nIdx] && probMap[nIdx] >= binThresh)
-                            {
-                                visited[nIdx] = true;
-                                stack[sp++] = nIdx;
+                                var nx = px + dx;
+                                if ((uint)nx >= (uint)mapWidth)
+                                {
+                                    continue;
+                                }
+
+                                var nIdx = nRow + nx;
+                                if (!visited[nIdx] && probMap[nIdx] >= binThresh)
+                                {
+                                    visited[nIdx] = true;
+                                    stack[sp++] = nIdx;
+                                }
                             }
                         }
                     }
-                }
 
-                var bw = maxX - minX + 1;
-                var bh = maxY - minY + 1;
-                if (count < MinComponentPixels || bw < MinComponentSidePx || bh < MinComponentSidePx)
-                {
-                    continue;
-                }
+                    var bw = maxX - minX + 1;
+                    var bh = maxY - minY + 1;
+                    if (count < MinComponentPixels || bw < MinComponentSidePx || bh < MinComponentSidePx)
+                    {
+                        continue;
+                    }
 
-                var meanScore = (float)(scoreSum / count);
-                if (meanScore < boxThresh)
-                {
-                    continue;
-                }
+                    var meanScore = (float)(scoreSum / count);
+                    if (meanScore < boxThresh)
+                    {
+                        continue;
+                    }
 
-                var area = (double)bw * bh;
-                var perimeter = 2.0 * (bw + bh);
-                var unclipDist = unclipRatio > 1.0f && perimeter > 0.0
-                    ? area * unclipRatio / perimeter
-                    : 0.0;
+                    var area = (double)bw * bh;
+                    var perimeter = 2.0 * (bw + bh);
+                    var unclipDist = unclipRatio > 1.0f && perimeter > 0.0
+                        ? area * unclipRatio / perimeter
+                        : 0.0;
 
-                var left = (minX - unclipDist) / mapWidth;
-                var top = (minY - unclipDist) / mapHeight;
-                var right = (maxX + 1 + unclipDist) / mapWidth;
-                var bottom = (maxY + 1 + unclipDist) / mapHeight;
+                    var left = (minX - unclipDist) / mapWidth;
+                    var top = (minY - unclipDist) / mapHeight;
+                    var right = (maxX + 1 + unclipDist) / mapWidth;
+                    var bottom = (maxY + 1 + unclipDist) / mapHeight;
 
-                var normalized = ClampNormalizedRect(
-                    new OcrNormalizedRect(left, top, right - left, bottom - top));
+                    var normalized = ClampNormalizedRect(
+                        new OcrNormalizedRect(left, top, right - left, bottom - top));
 
-                var origBoxW = normalized.Width * origWidth;
-                var origBoxH = normalized.Height * origHeight;
-                if (origBoxW >= 2.0 && origBoxH >= 2.0)
-                {
-                    boxes.Add(normalized);
+                    var origBoxW = normalized.Width * origWidth;
+                    var origBoxH = normalized.Height * origHeight;
+                    if (origBoxW >= 2.0 && origBoxH >= 2.0)
+                    {
+                        boxes.Add(normalized);
+                    }
                 }
             }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(stack);
+            ArrayPool<bool>.Shared.Return(visited);
         }
 
         return SortBoxReadingOrder(boxes);
@@ -183,6 +211,19 @@ public static class OcrPostProcessor
         OcrNormalizedRect lineBounds)
     {
         ArgumentNullException.ThrowIfNull(logits);
+        return DecodeCtcGreedy(logits.AsSpan(), timeSteps, vocabSize, charset, lineBounds);
+    }
+
+    /// <summary>
+    /// Zero-copy SIMD-accelerated span overload of <see cref="DecodeCtcGreedy(float[], int, int, IReadOnlyList{string}, OcrNormalizedRect)"/>.
+    /// </summary>
+    public static (string Text, float Confidence, IReadOnlyList<OcrCharBox> Chars) DecodeCtcGreedy(
+        ReadOnlySpan<float> logits,
+        int timeSteps,
+        int vocabSize,
+        IReadOnlyList<string> charset,
+        OcrNormalizedRect lineBounds)
+    {
         ArgumentNullException.ThrowIfNull(charset);
         ArgumentNullException.ThrowIfNull(lineBounds);
 
@@ -204,27 +245,12 @@ public static class OcrPostProcessor
 
         for (var t = 0; t < timeSteps; t++)
         {
-            var offset = t * vocabSize;
-            var bestIdx = 0;
-            var bestVal = float.NegativeInfinity;
-            var minVal = float.PositiveInfinity;
-            var sum = 0.0;
-
-            for (var v = 0; v < vocabSize; v++)
+            var step = logits.Slice(t * vocabSize, vocabSize);
+            var bestIdx = TensorPrimitives.IndexOfMax(step);
+            if (bestIdx < 0)
             {
-                var val = logits[offset + v];
-                if (val > bestVal)
-                {
-                    bestVal = val;
-                    bestIdx = v;
-                }
-
-                if (val < minVal)
-                {
-                    minVal = val;
-                }
-
-                sum += val;
+                prevIdx = 0;
+                continue;
             }
 
             if (bestIdx != 0 && bestIdx != prevIdx)
@@ -232,7 +258,7 @@ public static class OcrPostProcessor
                 var charIdx = bestIdx - 1;
                 if ((uint)charIdx < (uint)charset.Count)
                 {
-                    var tokenProb = ComputeStepProbability(logits, offset, vocabSize, bestVal, minVal, sum);
+                    var tokenProb = ComputeStepProbability(step, step[bestIdx]);
                     tokens.Add((charset[charIdx], tokenProb));
                 }
             }
@@ -509,14 +535,10 @@ public static class OcrPostProcessor
         return string.Join("\n", selectedRowTexts);
     }
 
-    private static float ComputeStepProbability(
-        float[] logits,
-        int offset,
-        int vocabSize,
-        float bestVal,
-        float minVal,
-        double rawSum)
+    private static float ComputeStepProbability(ReadOnlySpan<float> step, float bestVal)
     {
+        var minVal = TensorPrimitives.Min(step);
+        var rawSum = (double)TensorPrimitives.Sum(step);
         var isAlreadySoftmax = minVal >= 0f && bestVal <= 1.0f && Math.Abs(rawSum - 1.0) <= 0.05;
         if (isAlreadySoftmax)
         {
@@ -524,9 +546,9 @@ public static class OcrPostProcessor
         }
 
         var expSum = 0.0;
-        for (var v = 0; v < vocabSize; v++)
+        for (var v = 0; v < step.Length; v++)
         {
-            expSum += Math.Exp(logits[offset + v] - bestVal);
+            expSum += Math.Exp(step[v] - bestVal);
         }
 
         return expSum > 0.0 ? Math.Clamp((float)(1.0 / expSum), 0f, 1f) : 0f;

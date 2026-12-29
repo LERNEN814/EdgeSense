@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using EdgeSense.Core.Config;
@@ -12,7 +13,7 @@ namespace EdgeSense.AiWorker;
 /// PP-OCRv4 ONNX Runtime + DirectML OCR engine operating directly on raw <c>BGRA32</c> frame buffers.
 /// Lazy-loads sessions on the resolved adapter (with CPU fallback) and disposes cleanly on exit or device switch.
 /// </summary>
-public sealed class PpOcrEngine : IDisposable
+public sealed partial class PpOcrEngine : IDisposable
 {
     private const string DetModelFileName = "ch_PP-OCRv4_det_infer.onnx";
     private const string RecModelFileName = "ch_PP-OCRv4_rec_infer.onnx";
@@ -89,7 +90,7 @@ public sealed class PpOcrEngine : IDisposable
             EnsureSessionsAndCharsetLoaded(chain);
 
             var activeTarget = _loadedTarget!;
-            var detBoxes = RunDetection(bgraPixels.Span, widthPx, heightPx, strideBytes, ct);
+            var detBoxes = RunDetection(bgraPixels, widthPx, heightPx, strideBytes, ct);
             if (detBoxes.Count == 0)
             {
                 stopwatch.Stop();
@@ -101,7 +102,7 @@ public sealed class PpOcrEngine : IDisposable
                     Array.Empty<OcrLineResult>());
             }
 
-            var recognizedLines = RunRecognitionBatches(bgraPixels.Span, widthPx, heightPx, strideBytes, detBoxes, ct);
+            var recognizedLines = RunRecognitionBatches(bgraPixels, widthPx, heightPx, strideBytes, detBoxes, ct);
             var sortedLines = OcrPostProcessor.SortReadingOrder(recognizedLines);
             stopwatch.Stop();
 
@@ -255,7 +256,7 @@ public sealed class PpOcrEngine : IDisposable
     }
 
     private IReadOnlyList<OcrNormalizedRect> RunDetection(
-        ReadOnlySpan<byte> bgraPixels,
+        ReadOnlyMemory<byte> bgraPixels,
         int origWidth,
         int origHeight,
         int strideBytes,
@@ -267,40 +268,71 @@ public sealed class PpOcrEngine : IDisposable
         var detH = Math.Max(32, (int)Math.Round(origHeight * scale / 32.0) * 32);
 
         var detPlaneSize = detW * detH;
-        var inputBuffer = new float[3 * detPlaneSize];
+        var requiredFloats = 3 * detPlaneSize;
+        var inputBuffer = ArrayPool<float>.Shared.Rent(requiredFloats);
 
-        for (var dy = 0; dy < detH; dy++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var srcY = Math.Clamp((dy + 0.5) * origHeight / detH - 0.5, 0.0, origHeight - 1.0);
-            var outRowOffset = dy * detW;
+            var meanB = DetMeanBgr[0];
+            var meanG = DetMeanBgr[1];
+            var meanR = DetMeanBgr[2];
+            var invStdB = 1.0f / (255.0f * DetStdBgr[0]);
+            var invStdG = 1.0f / (255.0f * DetStdBgr[1]);
+            var invStdR = 1.0f / (255.0f * DetStdBgr[2]);
+            var biasB = meanB / DetStdBgr[0];
+            var biasG = meanG / DetStdBgr[1];
+            var biasR = meanR / DetStdBgr[2];
 
-            for (var dx = 0; dx < detW; dx++)
+            void ProcessRow(int dy)
             {
-                var srcX = Math.Clamp((dx + 0.5) * origWidth / detW - 0.5, 0.0, origWidth - 1.0);
-                var (b, g, r) = SampleBilinearBgr(bgraPixels, strideBytes, srcX, srcY, 0, origWidth - 1, 0, origHeight - 1);
+                var span = bgraPixels.Span;
+                var srcY = Math.Clamp((dy + 0.5) * origHeight / detH - 0.5, 0.0, origHeight - 1.0);
+                var outRowOffset = dy * detW;
 
-                var outIdx = outRowOffset + dx;
-                inputBuffer[outIdx] = (b / 255f - DetMeanBgr[0]) / DetStdBgr[0];
-                inputBuffer[detPlaneSize + outIdx] = (g / 255f - DetMeanBgr[1]) / DetStdBgr[1];
-                inputBuffer[2 * detPlaneSize + outIdx] = (r / 255f - DetMeanBgr[2]) / DetStdBgr[2];
+                for (var dx = 0; dx < detW; dx++)
+                {
+                    var srcX = Math.Clamp((dx + 0.5) * origWidth / detW - 0.5, 0.0, origWidth - 1.0);
+                    var (b, g, r) = SampleBilinearBgr(span, strideBytes, srcX, srcY, 0, origWidth - 1, 0, origHeight - 1);
+
+                    var outIdx = outRowOffset + dx;
+                    inputBuffer[outIdx] = b * invStdB - biasB;
+                    inputBuffer[detPlaneSize + outIdx] = g * invStdG - biasG;
+                    inputBuffer[2 * detPlaneSize + outIdx] = r * invStdR - biasR;
+                }
             }
+
+            if (detH >= 128)
+            {
+                Parallel.For(0, detH, new ParallelOptions { CancellationToken = ct }, ProcessRow);
+            }
+            else
+            {
+                for (var dy = 0; dy < detH; dy++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    ProcessRow(dy);
+                }
+            }
+
+            var detTensor = new DenseTensor<float>(inputBuffer.AsMemory(0, requiredFloats), [1, 3, detH, detW]);
+            var inputs = new[] { NamedOnnxValue.CreateFromTensor(DetInputName, detTensor) };
+
+            using var results = _detSession!.Run(inputs);
+            var outputTensor = results.First(static r => r.Name == DetOutputName).AsTensor<float>();
+            var probSpan = outputTensor is DenseTensor<float> dense
+                ? dense.Buffer.Span
+                : outputTensor.ToArray().AsSpan();
+
+            return OcrPostProcessor.ExtractDetBoxes(probSpan, detW, detH, origWidth, origHeight);
         }
-
-        var detTensor = new DenseTensor<float>(inputBuffer, [1, 3, detH, detW]);
-        var inputs = new[] { NamedOnnxValue.CreateFromTensor(DetInputName, detTensor) };
-
-        using var results = _detSession!.Run(inputs);
-        var outputTensor = results.First(static r => r.Name == DetOutputName).AsTensor<float>();
-        var probMap = outputTensor is DenseTensor<float> dense
-            ? dense.Buffer.ToArray()
-            : outputTensor.ToArray();
-
-        return OcrPostProcessor.ExtractDetBoxes(probMap, detW, detH, origWidth, origHeight);
+        finally
+        {
+            ArrayPool<float>.Shared.Return(inputBuffer);
+        }
     }
 
     private List<OcrLineResult> RunRecognitionBatches(
-        ReadOnlySpan<byte> bgraPixels,
+        ReadOnlyMemory<byte> bgraPixels,
         int origWidth,
         int origHeight,
         int strideBytes,
@@ -325,85 +357,102 @@ public sealed class PpOcrEngine : IDisposable
             crops.Add(new CropSpec(box, x0, y0, cropW, cropH, scaledW));
         }
 
+        var batches = BuildWidthSortedBatches(crops, RecMaxBatchSize);
         var results = new List<OcrLineResult>(crops.Count);
-        for (var batchStart = 0; batchStart < crops.Count; batchStart += RecMaxBatchSize)
+
+        foreach (var batch in batches)
         {
             ct.ThrowIfCancellationRequested();
-            var batchCount = Math.Min(RecMaxBatchSize, crops.Count - batchStart);
-            var maxScaledW = 0;
-            for (var i = 0; i < batchCount; i++)
-            {
-                if (crops[batchStart + i].ScaledWidth > maxScaledW)
-                {
-                    maxScaledW = crops[batchStart + i].ScaledWidth;
-                }
-            }
+            var batchCount = batch.Count;
+            var maxScaledW = batch[^1].ScaledWidth;
 
             var padW = Math.Max(RecMinPadWidth, ((maxScaledW + 31) / 32) * 32);
             var planeSize = RecImageHeight * padW;
             var sampleStride = 3 * planeSize;
-            var recBuffer = new float[batchCount * sampleStride];
+            var requiredFloats = batchCount * sampleStride;
+            var recBuffer = ArrayPool<float>.Shared.Rent(requiredFloats);
 
-            for (var bIdx = 0; bIdx < batchCount; bIdx++)
+            try
             {
-                var crop = crops[batchStart + bIdx];
-                var sampleOffset = bIdx * sampleStride;
+                // Clear exact batch slice so right-padded regions are guaranteed zeroed on pooled arrays.
+                Array.Clear(recBuffer, 0, requiredFloats);
 
-                for (var dy = 0; dy < RecImageHeight; dy++)
+                void ProcessCrop(int bIdx)
                 {
-                    var srcY = crop.Y0 + Math.Clamp((dy + 0.5) * crop.CropHeight / RecImageHeight - 0.5, 0.0, crop.CropHeight - 1.0);
-                    var outRowOffset = sampleOffset + dy * padW;
+                    var span = bgraPixels.Span;
+                    var crop = batch[bIdx];
+                    var sampleOffset = bIdx * sampleStride;
 
-                    for (var dx = 0; dx < crop.ScaledWidth; dx++)
+                    for (var dy = 0; dy < RecImageHeight; dy++)
                     {
-                        var srcX = crop.X0 + Math.Clamp((dx + 0.5) * crop.CropWidth / crop.ScaledWidth - 0.5, 0.0, crop.CropWidth - 1.0);
-                        var (b, g, r) = SampleBilinearBgr(
-                            bgraPixels,
-                            strideBytes,
-                            srcX,
-                            srcY,
-                            crop.X0,
-                            crop.X0 + crop.CropWidth - 1,
-                            crop.Y0,
-                            crop.Y0 + crop.CropHeight - 1);
+                        var srcY = crop.Y0 + Math.Clamp((dy + 0.5) * crop.CropHeight / RecImageHeight - 0.5, 0.0, crop.CropHeight - 1.0);
+                        var outRowOffset = sampleOffset + dy * padW;
 
-                        var outIdx = outRowOffset + dx;
-                        recBuffer[outIdx] = b / 127.5f - 1.0f;
-                        recBuffer[planeSize + outIdx] = g / 127.5f - 1.0f;
-                        recBuffer[2 * planeSize + outIdx] = r / 127.5f - 1.0f;
+                        for (var dx = 0; dx < crop.ScaledWidth; dx++)
+                        {
+                            var srcX = crop.X0 + Math.Clamp((dx + 0.5) * crop.CropWidth / crop.ScaledWidth - 0.5, 0.0, crop.CropWidth - 1.0);
+                            var (b, g, r) = SampleBilinearBgr(
+                                span,
+                                strideBytes,
+                                srcX,
+                                srcY,
+                                crop.X0,
+                                crop.X0 + crop.CropWidth - 1,
+                                crop.Y0,
+                                crop.Y0 + crop.CropHeight - 1);
+
+                            var outIdx = outRowOffset + dx;
+                            recBuffer[outIdx] = b / 127.5f - 1.0f;
+                            recBuffer[planeSize + outIdx] = g / 127.5f - 1.0f;
+                            recBuffer[2 * planeSize + outIdx] = r / 127.5f - 1.0f;
+                        }
+                    }
+                }
+
+                if (batchCount >= 4)
+                {
+                    Parallel.For(0, batchCount, new ParallelOptions { CancellationToken = ct }, ProcessCrop);
+                }
+                else
+                {
+                    for (var bIdx = 0; bIdx < batchCount; bIdx++)
+                    {
+                        ProcessCrop(bIdx);
+                    }
+                }
+
+                var recTensor = new DenseTensor<float>(recBuffer.AsMemory(0, requiredFloats), [batchCount, 3, RecImageHeight, padW]);
+                var inputs = new[] { NamedOnnxValue.CreateFromTensor(RecInputName, recTensor) };
+
+                using var outputs = _recSession!.Run(inputs);
+                var outTensor = outputs.First(static r => r.Name == RecOutputName).AsTensor<float>();
+                var dims = outTensor.Dimensions;
+                var timeSteps = dims[1];
+                var vocabSize = dims[2];
+                var stepStride = timeSteps * vocabSize;
+                var flatLogits = outTensor is DenseTensor<float> denseOut
+                    ? denseOut.Buffer.Span
+                    : outTensor.ToArray().AsSpan();
+
+                for (var bIdx = 0; bIdx < batchCount; bIdx++)
+                {
+                    var crop = batch[bIdx];
+                    var (text, conf, chars) = OcrPostProcessor.DecodeCtcGreedy(
+                        flatLogits.Slice(bIdx * stepStride, stepStride),
+                        timeSteps,
+                        vocabSize,
+                        _charset!,
+                        crop.Box);
+
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        results.Add(new OcrLineResult(text, conf, crop.Box, chars));
                     }
                 }
             }
-
-            var recTensor = new DenseTensor<float>(recBuffer, [batchCount, 3, RecImageHeight, padW]);
-            var inputs = new[] { NamedOnnxValue.CreateFromTensor(RecInputName, recTensor) };
-
-            using var outputs = _recSession!.Run(inputs);
-            var outTensor = outputs.First(static r => r.Name == RecOutputName).AsTensor<float>();
-            var dims = outTensor.Dimensions;
-            var timeSteps = dims[1];
-            var vocabSize = dims[2];
-            var stepStride = timeSteps * vocabSize;
-            var flatLogits = outTensor is DenseTensor<float> denseOut
-                ? denseOut.Buffer.Span
-                : outTensor.ToArray().AsSpan();
-
-            var itemLogits = new float[stepStride];
-            for (var bIdx = 0; bIdx < batchCount; bIdx++)
+            finally
             {
-                flatLogits.Slice(bIdx * stepStride, stepStride).CopyTo(itemLogits);
-                var crop = crops[batchStart + bIdx];
-                var (text, conf, chars) = OcrPostProcessor.DecodeCtcGreedy(
-                    itemLogits,
-                    timeSteps,
-                    vocabSize,
-                    _charset!,
-                    crop.Box);
-
-                if (!string.IsNullOrWhiteSpace(text))
-                {
-                    results.Add(new OcrLineResult(text, conf, crop.Box, chars));
-                }
+                ArrayPool<float>.Shared.Return(recBuffer);
             }
         }
 
@@ -457,12 +506,4 @@ public sealed class PpOcrEngine : IDisposable
         _loadedTarget = null;
         _loadedRequestedPrimary = null;
     }
-
-    private readonly record struct CropSpec(
-        OcrNormalizedRect Box,
-        int X0,
-        int Y0,
-        int CropWidth,
-        int CropHeight,
-        int ScaledWidth);
 }
