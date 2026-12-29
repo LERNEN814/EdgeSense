@@ -112,4 +112,41 @@ public sealed class SpringAndEdgeLayoutTests
         Assert.False(EdgeDockGeometry.ShouldOpenFromHover(false, 0, 120, isDraggingExternalData: true));
         Assert.False(EdgeDockGeometry.ShouldOpenFromHover(true, -5, 120, isDraggingExternalData: false));
     }
+
+    [Fact]
+    public void SpringSolver_WithNormalizedOpacityPreset_SettlesWithinFineEpsilon()
+    {
+        var spring = new SpringSolver(SpringPresets.NormalizedOpacity);
+        spring.SnapTo(0.0);
+        spring.Retarget(1.0);
+
+        // After 1 frame from 0 -> 1, must NOT prematurely settle with old 0.05 epsilon.
+        spring.Step(1.0 / 60.0, reducedMotion: false);
+        Assert.False(spring.IsSettled);
+
+        // Drive until settled; verify smooth convergence right to 1.0 without snapping at 0.96.
+        bool passedAboveNinetyFiveWithoutSettle = false;
+        for (int i = 0; i < 90; i++)
+        {
+            spring.Step(1.0 / 60.0, reducedMotion: false);
+            if (!spring.IsSettled && spring.Position > 0.95)
+            {
+                passedAboveNinetyFiveWithoutSettle = true;
+            }
+        }
+
+        Assert.True(passedAboveNinetyFiveWithoutSettle);
+        Assert.True(spring.IsSettled);
+        Assert.Equal(1.0, spring.Position);
+
+        // Retargeting mid-flight with a different preset preserves continuity.
+        var openClose = new SpringSolver(SpringPresets.SnappyOpen);
+        openClose.SnapTo(24.0);
+        openClose.Retarget(0.0);
+        for (int i = 0; i < 6; i++) openClose.Step(1.0 / 60.0, reducedMotion: false);
+        double midPos = openClose.Position;
+        openClose.Configure(SpringPresets.CrispClose);
+        openClose.Retarget(24.0);
+        Assert.Equal(midPos, openClose.Position);
+    }
 }

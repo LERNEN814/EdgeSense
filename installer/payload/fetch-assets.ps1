@@ -73,7 +73,19 @@ function Write-Text([string]$Path, [string]$Value) {
     [System.IO.File]::WriteAllText($Path, $Value, (New-Object System.Text.ASCIIEncoding))
 }
 
-function Expand-Zip([string]$ZipPath, [string]$Destination) {
+function Test-KeepLlamaRuntimeEntry([string]$EntryFullName) {
+    $fileName = [System.IO.Path]::GetFileName($EntryFullName)
+    if ([string]::IsNullOrWhiteSpace($fileName)) { return $false }
+    if ($fileName -ieq 'llama-server.exe' -or $fileName.StartsWith('LICENSE', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    if ($fileName.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return ($fileName -ine 'llama-cli-impl.dll')
+    }
+    return $false
+}
+
+function Expand-Zip([string]$ZipPath, [string]$Destination, [switch]$FilterLlamaRuntime) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $destinationFull = [System.IO.Path]::GetFullPath($Destination).TrimEnd('\')
     [System.IO.Directory]::CreateDirectory($destinationFull) | Out-Null
@@ -88,6 +100,10 @@ function Expand-Zip([string]$ZipPath, [string]$Destination) {
             $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destinationFull, $entry.FullName))
             if (-not $target.StartsWith("$destinationFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "Unsafe zip entry '$($entry.FullName)' in $ZipPath"
+            }
+
+            if ($FilterLlamaRuntime -and -not (Test-KeepLlamaRuntimeEntry $entry.FullName)) {
+                continue
             }
 
             [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
@@ -217,7 +233,7 @@ foreach ($asset in $selected) {
             }
 
             Write-Host "[unzip] $label -> $($asset.Dir)"
-            Expand-Zip -ZipPath $zip -Destination $dir
+            Expand-Zip -ZipPath $zip -Destination $dir -FilterLlamaRuntime:($asset.Dir -ieq 'runtime\llama')
             Write-Text -Path $marker -Value $asset.Sha
             [System.IO.File]::Delete($zip)
             $done++

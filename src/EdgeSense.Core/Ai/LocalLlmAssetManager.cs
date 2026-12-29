@@ -193,6 +193,81 @@ public sealed class LocalLlmAssetManager
         return ResolveLlamaServerExePath() is not null && ResolveEffectiveModelPath(config) is not null;
     }
 
+    /// <summary>
+    /// Determines whether an extracted runtime file is required by EdgeSense's managed <c>llama-server.exe</c>.
+    /// Drops unused CLI executables and <c>llama-cli-impl.dll</c> while retaining all CPU/CUDA runtime DLLs and markers.
+    /// </summary>
+    internal static bool ShouldKeepRuntimeEntry(string relativeEntryPath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeEntryPath))
+        {
+            return false;
+        }
+
+        var fileName = Path.GetFileName(relativeEntryPath);
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        if (fileName.Equals(LlamaServerExeName, StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith(RuntimeVerifiedMarkerPrefix, StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals(LegacyRuntimeVerifiedMarkerFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return !fileName.Equals("llama-cli-impl.dll", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Removes unused CLI executables and redundant CLI implementation DLLs from <see cref="EdgeSensePaths.LlamaRuntimeDir"/>
+    /// without affecting <c>llama-server.exe</c>, runtime DLLs, or SHA-256 verification markers.
+    /// </summary>
+    public (int DeletedFiles, long FreedBytes) PruneUnusedRuntimeFiles()
+    {
+        var runtimeDir = _paths.LlamaRuntimeDir;
+        if (!Directory.Exists(runtimeDir))
+        {
+            return (0, 0);
+        }
+
+        int deleted = 0;
+        long freed = 0;
+        foreach (var filePath in Directory.EnumerateFiles(runtimeDir, "*", SearchOption.AllDirectories))
+        {
+            var fileName = Path.GetFileName(filePath);
+            if (fileName.EndsWith(".part", StringComparison.OrdinalIgnoreCase) ||
+                fileName.EndsWith(".download", StringComparison.OrdinalIgnoreCase) ||
+                ShouldKeepRuntimeEntry(fileName))
+            {
+                continue;
+            }
+
+            try
+            {
+                var info = new FileInfo(filePath);
+                long length = info.Length;
+                info.Attributes = FileAttributes.Normal;
+                info.Delete();
+                deleted++;
+                freed += length;
+            }
+            catch
+            {
+                // Best-effort cleanup; skip locked files.
+            }
+        }
+
+        return (deleted, freed);
+    }
+
     public async Task EnsureAssetsDownloadedAsync(
         IProgress<LocalLlmDownloadProgress>? progress = null,
         CancellationToken ct = default)
@@ -697,7 +772,11 @@ public sealed class LocalLlmAssetManager
                     if (string.IsNullOrEmpty(entry.Name) &&
                         (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')))
                     {
-                        Directory.CreateDirectory(targetEntryPath);
+                        continue;
+                    }
+
+                    if (!ShouldKeepRuntimeEntry(entry.FullName))
+                    {
                         continue;
                     }
 

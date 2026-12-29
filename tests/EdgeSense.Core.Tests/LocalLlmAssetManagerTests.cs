@@ -421,6 +421,63 @@ public sealed class LocalLlmAssetManagerTests : IDisposable
         Assert.True(fastCached.Sha256Verified);
     }
 
+    [Fact]
+    public async Task LocalLlmAssetManager_FiltersRuntimeZipExtraction_AndPrunesUnusedCliFilesWithoutBreakingMarker()
+    {
+        var root = CreateTempRoot();
+        var paths = new EdgeSensePaths(root);
+        paths.EnsureCreated();
+
+        var runtimeZip = CreateZipBytes(
+            ("llama-server.exe", "MZ-server"u8.ToArray()),
+            ("llama-server-impl.dll", "MZ-impl"u8.ToArray()),
+            ("ggml-cpu-alderlake.dll", "MZ-cpu"u8.ToArray()),
+            ("llama-connect.exe", "MZ-unused-connect"u8.ToArray()),
+            ("llama-cli.exe", "MZ-unused-cli"u8.ToArray()),
+            ("llama-cli-impl.dll", "MZ-unused-cli-impl"u8.ToArray()),
+            ("LICENSE", "MIT"u8.ToArray()));
+        var zipSha = Convert.ToHexString(SHA256.HashData(runtimeZip)).ToLowerInvariant();
+
+        var handler = new RangeStubHttpMessageHandler(new Dictionary<string, byte[]>
+        {
+            ["https://example.test/llama.zip"] = runtimeZip
+        });
+        using var httpClient = new HttpClient(handler);
+        var catalog = new[]
+        {
+            new LocalLlmAsset("llama-server-win", "Server", LocalLlmAssetKind.RuntimeZip, "llama.zip", "https://example.test/llama.zip", zipSha, runtimeZip.Length)
+        };
+        var manager = new LocalLlmAssetManager(paths, httpClient, catalog);
+
+        await manager.EnsureAssetsDownloadedAsync();
+
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-server.exe")));
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-server-impl.dll")));
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "ggml-cpu-alderlake.dll")));
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "LICENSE")));
+        Assert.False(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-connect.exe")));
+        Assert.False(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-cli.exe")));
+        Assert.False(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-cli-impl.dll")));
+
+        // Seed stray CLI files simulating an older pre-v2 extraction and verify PruneUnusedRuntimeFiles cleans them cleanly.
+        var strayConnect = Path.Combine(paths.LlamaRuntimeDir, "llama-connect.exe");
+        var strayCliDll = Path.Combine(paths.LlamaRuntimeDir, "llama-cli-impl.dll");
+        File.WriteAllBytes(strayConnect, new byte[2048]);
+        File.WriteAllBytes(strayCliDll, new byte[1024]);
+
+        var (deleted, freed) = manager.PruneUnusedRuntimeFiles();
+
+        Assert.Equal(2, deleted);
+        Assert.Equal(3072, freed);
+        Assert.False(File.Exists(strayConnect));
+        Assert.False(File.Exists(strayCliDll));
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "llama-server.exe")));
+        Assert.True(File.Exists(Path.Combine(paths.LlamaRuntimeDir, "ggml-cpu-alderlake.dll")));
+        var status = Assert.Single(manager.GetStatus());
+        Assert.True(status.IsReady);
+        Assert.True(status.Sha256Verified);
+    }
+
     private static byte[] CreateZipBytes(params (string EntryName, byte[] Content)[] entries)
     {
         using var ms = new MemoryStream();

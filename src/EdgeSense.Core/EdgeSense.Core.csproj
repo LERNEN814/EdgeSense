@@ -2,6 +2,7 @@
   <PropertyGroup>
     <AssemblyName>EdgeSense.Core</AssemblyName>
     <RootNamespace>EdgeSense.Core</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
